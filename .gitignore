@@ -1,0 +1,14 @@
+# Build outputs
+/build/
+/crunchybridge.nso
+*.o
+*.elf
+*.d
+
+# Python
+__pycache__/
+*.pyc
+
+# OS/editor
+.DS_Store
+*.swp

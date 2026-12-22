@@ -1,0 +1,820 @@
+// kaiHEN plugin: on-device Crunchyroll -> KAA/Krussdomi bridge.
+//
+// Runs as a standalone Switch 2 homebrew plugin process (/kaihen/plugins/
+// crunchybridge.nso). It listens on 0.0.0.0:8000 and serves both the Wasabi API
+// endpoints used by the patched Crunchyroll client and the HLS/ASS media routes.
+//
+// SPDX-License-Identifier: MIT
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+
+#include <switch.h>
+#include <kaihen/plugin.h>
+#include <curl/curl.h>
+
+#include "util.h"
+#include "bridge.h"
+#include "plog.h"
+#include "sdaccess.h"
+
+u32 __nx_applet_type = AppletType_None;
+size_t __nx_heap_size = 0x2000000; // 32 MiB (HLS remux peaks on large segments)
+
+// Plugins have no services before pluginRuntimeInitialize(). Replace libounce's
+// normal app init with empty hooks, as required by kaihen/plugin.h.
+void __appInit(void) {}
+void __appExit(void) {}
+
+#define PLUGIN_PORT 8000
+#define LOG_PATH "/kaihen/crunchybridge.log"
+#define RESULT_PATH "/kaihen/crunchybridge-probe-result.json"
+#define URLS_PATH "/kaihen/crunchybridge-probe.txt"
+#define MODE_PATH "/kaihen/crunchybridge-mode.txt"
+#define PROBE_JSON_CAP 16384
+#define RECENT_COUNT 32
+#define RECENT_LEN 320
+#define REQ_CAP (256 * 1024)
+
+static FsFileSystem g_sd;
+static bool g_sd_ok = false;
+static Mutex g_io_lock;
+static Mutex g_probe_lock;
+static Mutex g_recent_lock;
+
+static int g_listen_fd = -1;
+static bool g_listen_ok = false;
+
+static char g_mode[16] = "serve";
+static char g_probe_json[PROBE_JSON_CAP];
+static bool g_probe_done = false;
+static bool g_curl_inited = false;
+
+static char g_recent[RECENT_COUNT][RECENT_LEN];
+static u32 g_recent_count = 0;
+static u32 g_recent_next = 0;
+
+static char g_req[REQ_CAP];
+
+// ---------------------------------------------------------------- SD helpers
+static void sd_append_file(const char *path, const char *data, size_t len) {
+    if (!g_sd_ok || !data || !len) return;
+    FsFile f;
+    Result rc = fsFsOpenFile(&g_sd, path,
+                             FsOpenMode_Read | FsOpenMode_Write | FsOpenMode_Append, &f);
+    if (R_FAILED(rc)) return;
+    s64 sz = 0;
+    if (R_FAILED(fsFileGetSize(&f, &sz)) || sz < 0) sz = 0;
+    fsFileWrite(&f, sz, data, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+}
+
+static void sd_replace_file(const char *path, const char *data, size_t len) {
+    if (!g_sd_ok || !data) return;
+    fsFsDeleteFile(&g_sd, path);
+    if (R_FAILED(fsFsCreateFile(&g_sd, path, 0, 0))) return;
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(&g_sd, path, FsOpenMode_Write, &f))) return;
+    fsFileWrite(&f, 0, data, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+}
+
+static int sd_read_file(const char *path, char *out, size_t cap) {
+    if (!g_sd_ok || !cap) return -1;
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(&g_sd, path, FsOpenMode_Read, &f))) return -1;
+    s64 sz = 0;
+    if (R_FAILED(fsFileGetSize(&f, &sz)) || sz <= 0) {
+        fsFileClose(&f);
+        return 0;
+    }
+    if ((size_t)sz > cap - 1) sz = (s64)(cap - 1);
+    u64 nread = 0;
+    if (R_FAILED(fsFileRead(&f, 0, out, (u64)sz, 0, &nread))) nread = 0;
+    fsFileClose(&f);
+    out[nread] = '\0';
+    return (int)nread;
+}
+
+int sd_read_text(const char *path, char *out, size_t cap) {
+    return sd_read_file(path, out, cap);
+}
+
+int sd_mkdir(const char *path) {
+    if (!g_sd_ok || !path) return -1;
+    char parent[128];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        sd_mkdir(parent);
+    }
+    FsDirEntryType et;
+    if (R_FAILED(fsFsGetEntryType(&g_sd, path, &et))) fsFsCreateDirectory(&g_sd, path);
+    return 0;
+}
+
+int sd_write_text(const char *path, const char *data, size_t len) {
+    mutexLock(&g_io_lock);
+    sd_replace_file(path, data, len);
+    mutexUnlock(&g_io_lock);
+    return 0;
+}
+
+static void log_line(const char *fmt, ...) {
+    char msg[1800];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    char line[2048];
+    int n = snprintf(line, sizeof(line), "[%lld] %s\n",
+                     (long long)time(NULL), msg);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
+    mutexLock(&g_io_lock);
+    sd_append_file(LOG_PATH, line, (size_t)n);
+    mutexUnlock(&g_io_lock);
+}
+
+void plog(const char *fmt, ...) {
+    char msg[1600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    log_line("%s", msg);
+}
+
+static void add_recent(const char *fmt, ...) {
+    char tmp[RECENT_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    for (char *p = tmp; *p; p++) {
+        if (*p == '\r' || *p == '\n') *p = ' ';
+    }
+    mutexLock(&g_recent_lock);
+    snprintf(g_recent[g_recent_next], RECENT_LEN, "%s", tmp);
+    g_recent_next = (g_recent_next + 1) % RECENT_COUNT;
+    if (g_recent_count < RECENT_COUNT) g_recent_count++;
+    mutexUnlock(&g_recent_lock);
+}
+
+// ---------------------------------------------------------------- JSON helpers (probe result)
+// Fixed-buffer appendf (does NOT reallocate; used for the static probe/recent buffers).
+static void sb_appendf_local(StrBuf *sb, const char *fmt, ...) {
+    if (!sb || !sb->buf || sb->len >= sb->cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(sb->buf + sb->len, sb->cap - sb->len, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    size_t add = (size_t)n;
+    if (add >= sb->cap - sb->len) add = sb->cap - sb->len - 1;
+    sb->len += add;
+    sb->buf[sb->len] = '\0';
+}
+
+// Fixed-buffer JSON string append (does not reallocate).
+static void sb_json_str_local(StrBuf *sb, const char *s) {
+    if (!sb || !sb->buf) return;
+    sb_appendf_local(sb, "\"");
+    if (!s) s = "";
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"':  sb_appendf_local(sb, "\\\""); break;
+            case '\\': sb_appendf_local(sb, "\\\\"); break;
+            case '\b': sb_appendf_local(sb, "\\b"); break;
+            case '\f': sb_appendf_local(sb, "\\f"); break;
+            case '\n': sb_appendf_local(sb, "\\n"); break;
+            case '\r': sb_appendf_local(sb, "\\r"); break;
+            case '\t': sb_appendf_local(sb, "\\t"); break;
+            default:
+                if (*p < 0x20 || *p > 0x7e) sb_appendf_local(sb, "\\u%04x", *p);
+                else sb_appendf_local(sb, "%c", *p);
+        }
+    }
+    sb_appendf_local(sb, "\"");
+}
+
+// ---------------------------------------------------------------- HTTP out (probes)
+typedef struct {
+    char data[2048];
+    size_t len;
+} ProbeBuf;
+
+typedef struct {
+    CURLcode curl_code;
+    long http_code;
+    double total_ms;
+    curl_off_t bytes;
+    long ssl_verify_result;
+    char error[160];
+    char content_type[128];
+    char preview[240];
+} ProbeResult;
+
+static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    ProbeBuf *b = (ProbeBuf *)userdata;
+    size_t n = size * nmemb;
+    if (b->len < sizeof(b->data) - 1) {
+        size_t room = sizeof(b->data) - 1 - b->len;
+        size_t cp = n < room ? n : room;
+        memcpy(b->data + b->len, ptr, cp);
+        b->len += cp;
+        b->data[b->len] = '\0';
+    }
+    return n;
+}
+
+static void make_preview(const char *data, size_t len, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = '\0';
+    if (!data || !len) return;
+    size_t n = len < 160 ? len : 160;
+    int nonprint = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)data[i];
+        if (c < 0x20 || c > 0x7e) nonprint++;
+    }
+    if (nonprint > (int)(n / 5)) {
+        size_t o = 0;
+        o += (size_t)snprintf(out + o, cap - o, "<binary %zu bytes> hex:", len);
+        size_t hn = len < 24 ? len : 24;
+        for (size_t i = 0; i < hn && o + 4 < cap; i++)
+            o += (size_t)snprintf(out + o, cap - o, " %02x", (unsigned char)data[i]);
+        return;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)data[i];
+        out[o++] = (c >= 0x20 && c <= 0x7e) ? (char)c : '.';
+    }
+    out[o] = '\0';
+}
+
+static void probe_http(const char *url, bool post, const char *post_body,
+                       const char *referer, const char *user_agent,
+                       const char *const *extra_headers, int n_extra,
+                       ProbeResult *out) {
+    memset(out, 0, sizeof(*out));
+    out->total_ms = 0;
+    out->content_type[0] = '\0';
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        out->curl_code = CURLE_FAILED_INIT;
+        snprintf(out->error, sizeof(out->error), "curl_easy_init failed");
+        return;
+    }
+    ProbeBuf body;
+    body.len = 0;
+    body.data[0] = '\0';
+
+    struct curl_slist *hdrs = NULL;
+    if (post) hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    if (post) hdrs = curl_slist_append(hdrs, "Accept: application/json");
+    if (referer && referer[0]) {
+        char h[512];
+        snprintf(h, sizeof(h), "Referer: %s", referer);
+        hdrs = curl_slist_append(hdrs, h);
+    }
+    for (int i = 0; i < n_extra; i++) {
+        if (extra_headers && extra_headers[i])
+            hdrs = curl_slist_append(hdrs, extra_headers[i]);
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    if (user_agent && user_agent[0]) curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent);
+    if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    if (post) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post_body ? post_body : "");
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(post_body ? post_body : ""));
+    } else {
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    }
+
+    out->curl_code = curl_easy_perform(curl);
+    if (out->curl_code == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->http_code);
+        curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &out->total_ms);
+        out->total_ms *= 1000.0;
+        curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD_T, &out->bytes);
+        curl_easy_getinfo(curl, CURLINFO_SSL_VERIFYRESULT, &out->ssl_verify_result);
+        char *ct = NULL;
+        curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct);
+        if (ct) snprintf(out->content_type, sizeof(out->content_type), "%s", ct);
+        out->error[0] = '\0';
+    } else {
+        snprintf(out->error, sizeof(out->error), "%s", curl_easy_strerror(out->curl_code));
+    }
+    make_preview(body.data, body.len, out->preview, sizeof(out->preview));
+
+    if (hdrs) curl_slist_free_all(hdrs);
+    curl_easy_cleanup(curl);
+}
+
+static void append_probe_result(StrBuf *sb, const ProbeResult *r) {
+    sb_appendf_local(sb, "{\"ok\":%s,\"http_code\":%ld,\"curl_code\":%d,\"error\":",
+                     r->curl_code == CURLE_OK ? "true" : "false", r->http_code, (int)r->curl_code);
+    sb_json_str_local(sb, r->error);
+    sb_appendf_local(sb, ",\"content_type\":");
+    sb_json_str_local(sb, r->content_type);
+    sb_appendf_local(sb, ",\"bytes\":%lld,\"ms\":%.0f,\"ssl_verify_result\":%ld,\"preview\":",
+                     (long long)r->bytes, r->total_ms, r->ssl_verify_result);
+    sb_json_str_local(sb, r->preview);
+    sb_appendf_local(sb, "}");
+}
+
+struct UrlProbe {
+    char url[768];
+    char referer[256];
+};
+
+static int load_url_probes(struct UrlProbe *out, int max) {
+    char raw[4096];
+    int n = sd_read_file(URLS_PATH, raw, sizeof(raw));
+    if (n <= 0) return 0;
+    int count = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(raw, "\n", &save); line && count < max;
+         line = strtok_r(NULL, "\n", &save)) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+            line[--len] = '\0';
+        while (*line == ' ' || *line == '\t') line++;
+        if (!*line || *line == '#') continue;
+        if (strncmp(line, "http://", 7) != 0 && strncmp(line, "https://", 8) != 0) continue;
+        char *tab = strchr(line, '\t');
+        char *ref = NULL;
+        if (tab) { *tab = '\0'; ref = tab + 1; }
+        memset(&out[count], 0, sizeof(out[count]));
+        snprintf(out[count].url, sizeof(out[count].url), "%s", line);
+        if (ref && *ref) snprintf(out[count].referer, sizeof(out[count].referer), "%s", ref);
+        count++;
+    }
+    return count;
+}
+
+static const char *PROBE_CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static void run_probes(const char *reason) {
+    char out[PROBE_JSON_CAP];
+    StrBuf sb = { out, sizeof(out), 0 };
+    out[0] = '\0';
+
+    log_line("probe start (%s)", reason);
+    if (!g_curl_inited) {
+        CURLcode cg = curl_global_init(CURL_GLOBAL_DEFAULT);
+        log_line("curl_global_init -> %d (%s)", (int)cg, curl_easy_strerror(cg));
+        g_curl_inited = true;
+    }
+    bool ok = false;
+    {
+        ProbeResult r;
+        log_line("probe plain_http start");
+        probe_http("http://example.com/", false, NULL, NULL, "crunchybridge-probe/1.0", NULL, 0, &r);
+        log_line("probe plain_http: curl=%d http=%ld ms=%.0f bytes=%lld ctype=%s err=%s",
+                 (int)r.curl_code, r.http_code, r.total_ms, (long long)r.bytes, r.content_type, r.error);
+        sb_appendf_local(&sb, "{\"phase\":0,\"reason\":");
+        sb_json_str_local(&sb, reason);
+        sb_appendf_local(&sb, ",\"time\":%lld,\"plain_http\":", (long long)time(NULL));
+        append_probe_result(&sb, &r);
+    }
+    {
+        ProbeResult r;
+        log_line("probe anilist start");
+        probe_http("https://graphql.anilist.co", true,
+                   "{\"query\":\"query ($id: Int) { Media(id: $id, type: ANIME) { id title { english romaji } } }\",\"variables\":{\"id\":207191}}",
+                   NULL, "crunchybridge-probe/1.0", NULL, 0, &r);
+        log_line("probe anilist: curl=%d http=%ld ms=%.0f bytes=%lld err=%s",
+                 (int)r.curl_code, r.http_code, r.total_ms, (long long)r.bytes, r.error);
+        sb_appendf_local(&sb, ",\"anilist\":");
+        append_probe_result(&sb, &r);
+        ok = (r.curl_code == CURLE_OK);
+    }
+    {
+        static const char *miruro_headers[] = {
+            "Accept: */*", "Accept-Language: en-US,en;q=0.9", "Origin: https://www.miruro.tv",
+            "Sec-Fetch-Dest: empty", "Sec-Fetch-Mode: cors", "Sec-Fetch-Site: same-origin",
+            "Priority: u=1, i",
+        };
+        ProbeResult r;
+        log_line("probe miruro start");
+        probe_http("https://www.miruro.tv/api/v1/anime?anilist_id_in=207191&limit=100",
+                   false, NULL, "https://www.miruro.tv/", PROBE_CHROME_UA,
+                   miruro_headers, (int)(sizeof(miruro_headers) / sizeof(miruro_headers[0])), &r);
+        log_line("probe miruro: curl=%d http=%ld ms=%.0f bytes=%lld ctype=%s err=%s preview=%s",
+                 (int)r.curl_code, r.http_code, r.total_ms, (long long)r.bytes,
+                 r.content_type, r.error, r.preview);
+        sb_appendf_local(&sb, ",\"miruro\":");
+        append_probe_result(&sb, &r);
+    }
+    {
+        struct UrlProbe urls[4];
+        int nu = load_url_probes(urls, 4);
+        sb_appendf_local(&sb, ",\"urls\":[");
+        for (int i = 0; i < nu; i++) {
+            ProbeResult r;
+            log_line("probe url[%d] start", i);
+            probe_http(urls[i].url, false, NULL,
+                       urls[i].referer[0] ? urls[i].referer : NULL,
+                       PROBE_CHROME_UA, NULL, 0, &r);
+            log_line("probe url[%d]: curl=%d http=%ld ms=%.0f bytes=%lld ctype=%s err=%s preview=%s url=%s",
+                     i, (int)r.curl_code, r.http_code, r.total_ms, (long long)r.bytes,
+                     r.content_type, r.error, r.preview, urls[i].url);
+            if (i) sb_appendf_local(&sb, ",");
+            sb_appendf_local(&sb, "{\"url\":");
+            sb_json_str_local(&sb, urls[i].url);
+            sb_appendf_local(&sb, ",\"referer\":");
+            sb_json_str_local(&sb, urls[i].referer);
+            sb_appendf_local(&sb, ",\"result\":");
+            append_probe_result(&sb, &r);
+            sb_appendf_local(&sb, "}");
+        }
+        sb_appendf_local(&sb, "]");
+    }
+    sb_appendf_local(&sb, ",\"curl_ok\":%s,\"status\":\"done\"}", ok ? "true" : "false");
+
+    mutexLock(&g_probe_lock);
+    snprintf(g_probe_json, sizeof(g_probe_json), "%s", out);
+    g_probe_done = true;
+    mutexUnlock(&g_probe_lock);
+
+    mutexLock(&g_io_lock);
+    sd_replace_file(RESULT_PATH, out, strlen(out));
+    mutexUnlock(&g_io_lock);
+    log_line("probe done (%s), wrote %s (%zu bytes)", reason, RESULT_PATH, strlen(out));
+}
+
+// ---------------------------------------------------------------- HTTP in
+static int set_blocking(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+}
+
+static int send_all(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void send_response_bin(int fd, int code, const char *reason,
+                              const char *ctype, const char *body, size_t len) {
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %lu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n"
+                     "\r\n",
+                     code, reason, ctype ? ctype : "application/json",
+                     (unsigned long)len);
+    if (n <= 0) return;
+    if (send_all(fd, hdr, (size_t)n) == 0 && len) send_all(fd, body, len);
+}
+
+static const char *status_reason(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        default: return "OK";
+    }
+}
+
+static void snapshot_probe(char *out, size_t cap, bool *done) {
+    mutexLock(&g_probe_lock);
+    snprintf(out, cap, "%s", g_probe_json);
+    if (done) *done = g_probe_done;
+    mutexUnlock(&g_probe_lock);
+}
+
+static void build_recent_json(char *out, size_t cap) {
+    StrBuf sb = { out, cap, 0 };
+    sb_appendf_local(&sb, "{\"count\":%u,\"requests\":[", g_recent_count);
+    mutexLock(&g_recent_lock);
+    u32 start = (g_recent_count < RECENT_COUNT) ? 0 : g_recent_next;
+    for (u32 i = 0; i < g_recent_count; i++) {
+        u32 idx = (start + i) % RECENT_COUNT;
+        if (i) sb_appendf_local(&sb, ",");
+        sb_json_str_local(&sb, g_recent[idx]);
+    }
+    mutexUnlock(&g_recent_lock);
+    sb_appendf_local(&sb, "]}");
+}
+
+static void handle_request(int fd, const char *peer_ip) {
+    u64 tick0 = svcGetSystemTick();
+    size_t len = 0;
+    g_req[0] = '\0';
+    char *hdr_end = NULL;
+    while (len < REQ_CAP - 1) {
+        ssize_t n = recv(fd, g_req + len, REQ_CAP - 1 - len, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        g_req[len] = '\0';
+        hdr_end = strstr(g_req, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end && len == 0) return;
+
+    size_t header_len = hdr_end ? (size_t)(hdr_end - g_req) + 4 : len;
+    // Read body according to Content-Length (bounded by REQ_CAP).
+    size_t content_len = 0;
+    {
+        const char *cl = NULL;
+        const char *p = g_req;
+        while (p < g_req + header_len) {
+            if (strncasecmp(p, "Content-Length:", 15) == 0) { cl = p + 15; break; }
+            const char *nl = strstr(p, "\r\n");
+            if (!nl) break;
+            p = nl + 2;
+        }
+        if (cl) content_len = (size_t)strtoul(cl, NULL, 10);
+    }
+    if (content_len > 0) {
+        if (header_len + content_len > REQ_CAP - 1) content_len = REQ_CAP - 1 - header_len;
+        while (len < header_len + content_len) {
+            ssize_t n = recv(fd, g_req + len, header_len + content_len - len, 0);
+            if (n <= 0) break;
+            len += (size_t)n;
+            g_req[len] = '\0';
+        }
+    }
+    const char *body = g_req + header_len;
+    size_t body_len = len > header_len ? len - header_len : 0;
+
+    char method[16] = {0};
+    char target[2048] = {0};
+    sscanf(g_req, "%15s %2047s", method, target);
+    if (!method[0]) return;
+    for (char *p = target; *p; p++) {
+        if (*p == '\r' || *p == '\n') { *p = '\0'; break; }
+    }
+
+    char path[2048];
+    snprintf(path, sizeof(path), "%s", target);
+    char *query = strchr(path, '?');
+    if (query) { *query = '\0'; query++; }
+    else query = path + strlen(path);
+
+    // Log truncated target.
+    char logt[380];
+    snprintf(logt, sizeof(logt), "%s", target);
+    if (strlen(logt) >= sizeof(logt) - 1) logt[sizeof(logt) - 4] = '.';
+    log_line("REQ %s %s %s", peer_ip, method, logt);
+    add_recent("%s %s %s", peer_ip, method, logt);
+
+    // Built-in probe/debug routes.
+    if (strcmp(path, "/health") == 0) {
+        char body_out[512];
+        int bn = snprintf(body_out, sizeof(body_out),
+                 "{\"ok\":true,\"service\":\"crunchybridge-plugin\",\"phase\":1,"
+                 "\"listening\":%s,\"probe_done\":%s,\"port\":%d}",
+                 g_listen_ok ? "true" : "false",
+                 g_probe_done ? "true" : "false", PLUGIN_PORT);
+        send_response_bin(fd, 200, "OK", "application/json", body_out, (size_t)bn);
+        return;
+    }
+    if (strcmp(path, "/probe") == 0) {
+        char probe_copy[PROBE_JSON_CAP];
+        snapshot_probe(probe_copy, sizeof(probe_copy), NULL);
+        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy));
+        return;
+    }
+    if (strcmp(path, "/probe/run") == 0) {
+        run_probes("manual");
+        char probe_copy[PROBE_JSON_CAP];
+        snapshot_probe(probe_copy, sizeof(probe_copy), NULL);
+        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy));
+        return;
+    }
+    if (strcmp(path, "/debug/recent") == 0) {
+        char recent[16384];
+        build_recent_json(recent, sizeof(recent));
+        send_response_bin(fd, 200, "OK", "application/json", recent, strlen(recent));
+        return;
+    }
+
+    // Strip the client's /content/v1|v2, /subs/v1|v2 prefixes.
+    const char *norm_path = path;
+    static const char *prefixes[] = { "/content/v2", "/content/v1", "/subs/v2", "/subs/v1" };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t pl = strlen(prefixes[i]);
+        if (strncmp(path, prefixes[i], pl) == 0 && (path[pl] == '/' || path[pl] == '\0')) {
+            norm_path = path[pl] ? path + pl : "/";
+            break;
+        }
+    }
+
+    StrBuf out; sb_init(&out);
+    char ctype[96] = "application/json";
+    int status = 200;
+    int rc = bridge_handle(method, norm_path, query, body, body_len,
+                           &out, ctype, sizeof(ctype), &status);
+    if (rc != 0) {
+        if (status == 200) status = 502;
+        sb_clear(&out);
+        sb_puts(&out, "{\"error\":\"bridge failure\"}");
+        snprintf(ctype, sizeof(ctype), "application/json");
+    }
+    size_t out_len = out.len;
+    const char *out_data = out.buf ? out.buf : "";
+    if (status == 200 && strlen(norm_path) <= 48) {
+        // Keep a short preview in the log for non-media API requests.
+        char prev[160];
+        size_t pn = out_len < 120 ? out_len : 120;
+        size_t o = 0;
+        for (size_t i = 0; i < pn && o + 1 < sizeof(prev); i++) {
+            unsigned char c = (unsigned char)out_data[i];
+            prev[o++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+        }
+        prev[o] = '\0';
+        u64 ms = (svcGetSystemTick() - tick0) * 1000ULL / 19200000ULL;
+        log_line("RESP %d len=%zu ct=%s ms=%llu body=%s", status, out_len, ctype, (unsigned long long)ms, prev);
+    } else {
+        u64 ms = (svcGetSystemTick() - tick0) * 1000ULL / 19200000ULL;
+        log_line("RESP %d len=%zu ct=%s ms=%llu", status, out_len, ctype, (unsigned long long)ms);
+    }
+    send_response_bin(fd, status, status_reason(status), ctype, out_data, out_len);
+    sb_free(&out);
+}
+
+static void load_mode(void) {
+    char raw[64];
+    if (sd_read_file(MODE_PATH, raw, sizeof(raw)) <= 0) return;
+    char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    int n = 0;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && n < (int)sizeof(g_mode) - 1) {
+        char c = *p++;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        g_mode[n++] = c;
+    }
+    g_mode[n] = '\0';
+    if (strcmp(g_mode, "none") && strcmp(g_mode, "init") && strcmp(g_mode, "init1") &&
+        strcmp(g_mode, "bsd_s") && strcmp(g_mode, "listen") && strcmp(g_mode, "serve")) {
+        snprintf(g_mode, sizeof(g_mode), "serve");
+    }
+}
+
+// ---------------------------------------------------------------- startup
+static void fs_init_storage(void) {
+    Result rc = fsInitialize();
+    if (R_FAILED(rc)) return;
+    rc = fsOpenSdCardFileSystem(&g_sd);
+    if (R_FAILED(rc)) return;
+    g_sd_ok = true;
+
+    FsDirEntryType et = FsDirEntryType_File;
+    if (R_FAILED(fsFsGetEntryType(&g_sd, "/kaihen", &et))) fsFsCreateDirectory(&g_sd, "/kaihen");
+    fsFsDeleteFile(&g_sd, LOG_PATH);
+    fsFsCreateFile(&g_sd, LOG_PATH, 0, 0);
+}
+
+static bool net_init_server(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        log_line("socket() failed errno=%d", errno);
+        return false;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(PLUGIN_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        log_line("bind(:%d) failed errno=%d", PLUGIN_PORT, errno);
+        close(fd);
+        return false;
+    }
+    if (listen(fd, 16) < 0) {
+        log_line("listen() failed errno=%d", errno);
+        close(fd);
+        return false;
+    }
+    set_blocking(fd);
+    g_listen_fd = fd;
+    return true;
+}
+
+int main(void) {
+    Handle ready = INVALID_HANDLE;
+    Result rc = pluginRuntimeInitialize(&ready);
+    if (R_FAILED(rc)) return rc;
+
+    mutexInit(&g_io_lock);
+    mutexInit(&g_probe_lock);
+    mutexInit(&g_recent_lock);
+    snprintf(g_probe_json, sizeof(g_probe_json), "{\"status\":\"not_run\",\"hint\":\"GET /probe/run\"}");
+
+    fs_init_storage();
+    log_line("crunchybridge plugin phase1 starting (heap=%zu, sd=%s)",
+             (size_t)__nx_heap_size, g_sd_ok ? "ok" : "unavailable");
+
+    load_mode();
+    log_line("mode=%s", g_mode);
+
+    if (strcmp(g_mode, "none") == 0) {
+        rc = svcSignalEvent(ready);
+        log_line("plugin ready signalled -> 0x%x (network disabled)", (unsigned)rc);
+        while (1) svcSleepThread(1000000000LL);
+        return 0;
+    }
+
+    Result sock_rc;
+    if (strcmp(g_mode, "init") == 0) {
+        sock_rc = socketInitializeDefault();
+        log_line("socketInitializeDefault -> 0x%x", (unsigned)sock_rc);
+    } else if (strcmp(g_mode, "bsd_s") == 0) {
+        SocketInitConfig cfg = *socketGetDefaultInitConfig();
+        cfg.num_bsd_sessions = 1;
+        cfg.bsd_service_type = BsdServiceType_System;
+        sock_rc = socketInitialize(&cfg);
+        log_line("socketInitialize(bsd:s, sessions=1) -> 0x%x", (unsigned)sock_rc);
+    } else {
+        SocketInitConfig cfg = *socketGetDefaultInitConfig();
+        cfg.num_bsd_sessions = 1;
+        sock_rc = socketInitialize(&cfg);
+        log_line("socketInitialize(bsd:u, sessions=1) -> 0x%x", (unsigned)sock_rc);
+    }
+
+    if (strcmp(g_mode, "init") == 0 || strcmp(g_mode, "init1") == 0 || strcmp(g_mode, "bsd_s") == 0) {
+        rc = svcSignalEvent(ready);
+        log_line("plugin ready signalled -> 0x%x (mode=%s, no listener)", (unsigned)rc, g_mode);
+        while (1) svcSleepThread(1000000000LL);
+        return 0;
+    }
+
+    g_listen_ok = net_init_server();
+    log_line("http server :%d -> %s", PLUGIN_PORT, g_listen_ok ? "listening on 0.0.0.0" : "FAILED");
+    bridge_init();
+
+    rc = svcSignalEvent(ready);
+    log_line("plugin ready signalled -> 0x%x", (unsigned)rc);
+
+    if (strcmp(g_mode, "listen") == 0) {
+        log_line("mode=listen: holding listening socket without accept loop");
+        while (1) svcSleepThread(1000000000LL);
+        return 0;
+    }
+
+    while (g_listen_ok) {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int fd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            svcSleepThread(20000000LL);
+            continue;
+        }
+        set_blocking(fd);
+        char ip[32] = "?";
+        char *ipstr = inet_ntoa(peer.sin_addr);
+        if (ipstr) snprintf(ip, sizeof(ip), "%s", ipstr);
+        handle_request(fd, ip);
+        close(fd);
+    }
+    while (1) svcSleepThread(1000000000LL);
+    return 0;
+}
