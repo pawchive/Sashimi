@@ -153,7 +153,7 @@ void media_cache_put(const MediaInfo *m) {
         if (g_media_cache[i].used && g_media_cache[i].m && g_media_cache[i].m->id == m->id) {
             // Keep existing full description if new one is empty.
             if (m->description && m->description[0] && (!g_media_cache[i].m->description || !g_media_cache[i].m->description[0])) {
-                free(g_media_cache[i].m);
+                media_free(g_media_cache[i].m);
                 g_media_cache[i].m = media_copy(m);
             }
             return;

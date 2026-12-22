@@ -37,20 +37,23 @@ static void img_array(StrBuf *sb, const char *url, int bw, int bh, const char *t
     sb_putc(sb, ']');
 }
 
-void wasabi_append_images(StrBuf *sb, const MediaInfo *m) {
-    const char *cover = (m && m->cover_xl && m->cover_xl[0]) ? m->cover_xl :
-                        ((m && m->cover_large) ? m->cover_large : "");
-    const char *banner = (m && m->banner && m->banner[0]) ? m->banner : cover;
-    sb_putc(sb, '{');
-    wjkey(sb, "thumbnail"); img_array(sb, cover, 320, 180, "thumbnail"); sb_putc(sb, ',');
-    wjkey(sb, "poster_tall"); img_array(sb, cover, 210, 315, "poster_tall"); sb_putc(sb, ','); 
-    wjkey(sb, "poster_wide"); img_array(sb, banner, 960, 540, "poster_wide");
-    sb_putc(sb, '}');
+// Grid cards normally point at the smaller "large" cover (see wasabi_set_card_cover_xl).
+static int g_card_cover_xl = 0;
+
+void wasabi_set_card_cover_xl(int use_extra_large) {
+    g_card_cover_xl = use_extra_large ? 1 : 0;
 }
 
-void wasabi_append_episode_images(StrBuf *sb, const MediaInfo *m, const char *image_url) {
-    const char *cover = (m && m->cover_xl && m->cover_xl[0]) ? m->cover_xl :
-                        ((m && m->cover_large) ? m->cover_large : "");
+static const char *pick_cover(const MediaInfo *m, int hires) {
+    if (!m) return "";
+    const char *xl = m->cover_xl ? m->cover_xl : "";
+    const char *lg = m->cover_large ? m->cover_large : "";
+    if (hires) return *xl ? xl : lg;
+    return *lg ? lg : xl;
+}
+
+static void append_image_map(StrBuf *sb, const MediaInfo *m, const char *image_url, int hires) {
+    const char *cover = pick_cover(m, hires);
     const char *banner = (m && m->banner && m->banner[0]) ? m->banner : cover;
     const char *thumb = (image_url && *image_url) ? image_url : cover;
     sb_putc(sb, '{');
@@ -58,6 +61,21 @@ void wasabi_append_episode_images(StrBuf *sb, const MediaInfo *m, const char *im
     wjkey(sb, "poster_tall"); img_array(sb, cover, 210, 315, "poster_tall"); sb_putc(sb, ',');
     wjkey(sb, "poster_wide"); img_array(sb, banner, 960, 540, "poster_wide");
     sb_putc(sb, '}');
+}
+
+void wasabi_append_images(StrBuf *sb, const MediaInfo *m) {
+    // Grid cards: AniList's "large" cover is about a third of the bytes of
+    // "extraLarge" and large enough for a card, so rows load much faster.
+    append_image_map(sb, m, NULL, g_card_cover_xl ? 1 : 0);
+}
+
+void wasabi_append_images_hi(StrBuf *sb, const MediaInfo *m) {
+    // Full-resolution map for the series detail page.
+    append_image_map(sb, m, NULL, 1);
+}
+
+void wasabi_append_episode_images(StrBuf *sb, const MediaInfo *m, const char *image_url) {
+    append_image_map(sb, m, image_url, g_card_cover_xl ? 1 : 0);
 }
 
 static void append_date(StrBuf *sb, const MediaInfo *m) {
@@ -142,7 +160,7 @@ void wasabi_series_info_v2(StrBuf *sb, const MediaInfo *m) {
     wjboolv(sb, "is_dubbed", 0); sb_putc(sb, ',');
     wjkey(sb, "maturity_ratings"); sb_puts(sb, "[\"14\"]"); sb_putc(sb, ',');
     wjkey(sb, "extended_maturity_rating"); sb_puts(sb, "{}"); sb_putc(sb, ',');
-    wjkey(sb, "images"); wasabi_append_images(sb, m); sb_putc(sb, ',');
+    wjkey(sb, "images"); wasabi_append_images_hi(sb, m); sb_putc(sb, ',');
     wjkey(sb, "audio_locales"); sb_puts(sb, "[\"" AUDIO_SUB "\"]"); sb_putc(sb, ',');
     wjkey(sb, "subtitle_locales"); sb_puts(sb, "[\"en-US\"]"); sb_putc(sb, ',');
     wjstr(sb, "content_provider", "crunchyroll"); sb_putc(sb, ',');

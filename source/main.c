@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <netinet/tcp.h>
 
 #include <switch.h>
 #include <kaihen/plugin.h>
@@ -25,6 +26,7 @@
 
 #include "util.h"
 #include "bridge.h"
+#include "wasabi.h"
 #include "plog.h"
 #include "sdaccess.h"
 #include "httpc.h"
@@ -43,6 +45,13 @@ void __appExit(void) {}
 #define RESULT_PATH "/kaihen/crunchybridge-probe-result.json"
 #define URLS_PATH "/kaihen/crunchybridge-probe.txt"
 #define MODE_PATH "/kaihen/crunchybridge-mode.txt"
+// Optional kill switches, one per line or space separated (see notes/findings.md):
+//   no-nodelay      leave Nagle on for client connections
+//   no-single-send  send response header and body as two writes
+//   no-100continue  do not send the interim 100 Continue nudge for request bodies
+//   xl-cards        use AniList extraLarge covers on grid cards (larger downloads)
+//   sync-log        flush every log line to SD immediately (old behaviour)
+#define OPTS_PATH "/kaihen/crunchybridge-opts.txt"
 #define PROBE_JSON_CAP 16384
 #define RECENT_COUNT 32
 #define RECENT_LEN 320
@@ -61,6 +70,14 @@ static char g_mode[16] = "serve";
 static char g_probe_json[PROBE_JSON_CAP];
 static bool g_probe_done = false;
 static bool g_curl_inited = false;
+
+static struct {
+    bool nodelay;       // TCP_NODELAY on accepted sockets
+    bool single_send;  // one send() for header + (small) body
+    bool nudge_100;    // interim 100 Continue when a request body is late
+    bool xl_cards;     // extraLarge covers on grid cards
+    bool sync_log;     // flush the log on every line
+} g_opt = { true, true, true, false, false };
 
 static char g_recent[RECENT_COUNT][RECENT_LEN];
 static u32 g_recent_count = 0;
@@ -133,21 +150,63 @@ int sd_write_text(const char *path, const char *data, size_t len) {
     return 0;
 }
 
-static void log_line(const char *fmt, ...) {
+// ---------------------------------------------------------------- log
+// Log lines are staged in memory and written to SD in batches: every SD append
+// is an open + write + flush, which used to happen twice per request (REQ, RESP)
+// on the request path. Non-routine lines (plog, errors, net events) still flush
+// at once, so anything logged just before a hang or crash stays on the card.
+#define LOGBUF_CAP 16384
+#define LOGBUF_FLUSH 8192
+static char g_logbuf[LOGBUF_CAP];
+static size_t g_log_len = 0;
+
+static void log_flush_locked(void) {
+    size_t n = g_log_len;
+    g_log_len = 0;
+    if (n && g_sd_ok) sd_append_file(LOG_PATH, g_logbuf, n);
+}
+
+static void log_flush(void) {
+    mutexLock(&g_io_lock);
+    log_flush_locked();
+    mutexUnlock(&g_io_lock);
+}
+
+static void log_emit(int immediate, const char *line, size_t n) {
+    if (n > LOGBUF_CAP) n = LOGBUF_CAP;
+    mutexLock(&g_io_lock);
+    if (g_log_len + n > LOGBUF_CAP) log_flush_locked();
+    memcpy(g_logbuf + g_log_len, line, n);
+    g_log_len += n;
+    if (g_opt.sync_log || immediate || g_log_len >= LOGBUF_FLUSH) log_flush_locked();
+    mutexUnlock(&g_io_lock);
+}
+
+static void log_vline(int immediate, const char *fmt, va_list ap) {
     char msg[1800];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     char line[2048];
     int n = snprintf(line, sizeof(line), "[%lld] %s\n",
                      (long long)time(NULL), msg);
     if (n < 0) return;
     if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
-    mutexLock(&g_io_lock);
-    sd_append_file(LOG_PATH, line, (size_t)n);
-    mutexUnlock(&g_io_lock);
+    log_emit(immediate, line, (size_t)n);
+}
+
+static void log_line(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    log_vline(1, fmt, ap);
+    va_end(ap);
+}
+
+// Routine request/response lines: buffered until the next flush trigger.
+static void log_line_deferred(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    log_vline(0, fmt, ap);
+    va_end(ap);
 }
 
 void plog(const char *fmt, ...) {
@@ -158,6 +217,22 @@ void plog(const char *fmt, ...) {
     va_end(ap);
     log_line("%s", msg);
 }
+
+// The system tick runs at 19.2 MHz on Switch 1 but 31.25 MHz on Switch 2
+// (libounce: 32 ns per tick). Hardcoding 19.2 MHz here inflated every
+// duration by 1.63x and made the sleep/wake watchdog treat each ordinary
+// 3 s idle poll timeout (~4.9 s as measured) as a console sleep, so the
+// listener and all upstream connections were torn down every 3 s of idleness.
+static u64 tick_hz(void) {
+    static u64 hz = 0;
+    if (!hz) {
+        hz = armGetSystemTickFreq();
+        if (hz < 1000000ULL || hz > 1000000000ULL) hz = 31250000ULL;
+    }
+    return hz;
+}
+
+static u64 ticks_to_ms(u64 ticks) { return ticks * 1000ULL / tick_hz(); }
 
 static void add_recent(const char *fmt, ...) {
     char tmp[RECENT_LEN];
@@ -518,8 +593,17 @@ static int send_all(int fd, const char *data, size_t len) {
     return 0;
 }
 
-static void send_response_bin(int fd, int code, const char *reason,
-                              const char *ctype, const char *body, size_t len) {
+// Responses up to this size go out in one send() so a small body never waits
+// behind its own header for an ack. Larger bodies are sent as header + body.
+#define SINGLE_SEND_MAX (256 * 1024)
+
+// Sends the response and returns how long the send took (ms). *send_ok (if
+// given) is 0 when the client went away before the response was written.
+static u64 send_response_bin(int fd, int code, const char *reason,
+                             const char *ctype, const char *body, size_t len,
+                             int *send_ok) {
+    u64 t0 = svcGetSystemTick();
+    int ok = 0;
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
@@ -530,8 +614,26 @@ static void send_response_bin(int fd, int code, const char *reason,
                      "\r\n",
                      code, reason, ctype ? ctype : "application/json",
                      (unsigned long)len);
-    if (n <= 0) return;
-    if (send_all(fd, hdr, (size_t)n) == 0 && len) send_all(fd, body, len);
+    if (n <= 0) {
+        if (send_ok) *send_ok = 0;
+        return 0;
+    }
+    if (len && g_opt.single_send && len <= SINGLE_SEND_MAX) {
+        char *both = (char *)malloc((size_t)n + len);
+        if (both) {
+            memcpy(both, hdr, (size_t)n);
+            memcpy(both + n, body, len);
+            ok = send_all(fd, both, (size_t)n + len) == 0;
+            free(both);
+        } else {
+            ok = send_all(fd, hdr, (size_t)n) == 0 && send_all(fd, body, len) == 0;
+        }
+    } else {
+        ok = send_all(fd, hdr, (size_t)n) == 0;
+        if (ok && len) ok = send_all(fd, body, len) == 0;
+    }
+    if (send_ok) *send_ok = ok;
+    return ticks_to_ms(svcGetSystemTick() - t0);
 }
 
 static const char *status_reason(int code) {
@@ -591,6 +693,9 @@ static void handle_request(int fd, const char *peer_ip) {
     }
 
     size_t header_len = (size_t)(hdr_end - g_req) + 4;
+    u64 tick_hdr = svcGetSystemTick();
+    u64 body_waited_ms = 0;
+    int nudged = 0;
     // Read body according to Content-Length (bounded by REQ_CAP).
     size_t content_len = 0;
     {
@@ -606,6 +711,17 @@ static void handle_request(int fd, const char *peer_ip) {
     }
     if (content_len > 0) {
         if (header_len + content_len > REQ_CAP - 1) content_len = REQ_CAP - 1 - header_len;
+        if (len < header_len + content_len) {
+            // Headers arrived without the body. When the client writes the body
+            // as a second segment right after the headers, it can sit in Nagle
+            // until the headers are acknowledged; give it a short grace period,
+            // then answer with an interim 100 Continue (libcurl ignores an
+            // unsolicited 1xx) so our stack sends that acknowledgement now.
+            if (g_opt.nudge_100 && wait_fd_ready(fd, POLLIN, 30) != 0) {
+                static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                if (send_all(fd, cont, sizeof(cont) - 1) == 0) nudged = 1;
+            }
+        }
         while (len < header_len + content_len) {
             if (wait_fd_ready(fd, POLLIN, 5000) != 0) break;
             ssize_t n = recv(fd, g_req + len, header_len + content_len - len, 0);
@@ -616,6 +732,7 @@ static void handle_request(int fd, const char *peer_ip) {
             len += (size_t)n;
             g_req[len] = '\0';
         }
+        body_waited_ms = ticks_to_ms(svcGetSystemTick() - tick_hdr);
     }
     const char *body = g_req + header_len;
     size_t body_len = len > header_len ? len - header_len : 0;
@@ -638,7 +755,13 @@ static void handle_request(int fd, const char *peer_ip) {
     char logt[380];
     snprintf(logt, sizeof(logt), "%s", target);
     if (strlen(logt) >= sizeof(logt) - 1) logt[sizeof(logt) - 4] = '.';
-    log_line("REQ %s %s %s", peer_ip, method, logt);
+    log_line_deferred("REQ %s %s %s", peer_ip, method, logt);
+    if (body_waited_ms >= 25) {
+        // Request bodies that arrive after their headers: the wait is spent
+        // on the loopback path, not in the bridge.
+        log_line("http: request body waited %llu ms after headers (len=%zu%s)",
+                 (unsigned long long)body_waited_ms, content_len, nudged ? ", nudged" : "");
+    }
     add_recent("%s %s %s", peer_ip, method, logt);
 
     // Built-in probe/debug routes.
@@ -649,26 +772,26 @@ static void handle_request(int fd, const char *peer_ip) {
                  "\"listening\":%s,\"probe_done\":%s,\"port\":%d}",
                  g_listen_ok ? "true" : "false",
                  g_probe_done ? "true" : "false", PLUGIN_PORT);
-        send_response_bin(fd, 200, "OK", "application/json", body_out, (size_t)bn);
+        send_response_bin(fd, 200, "OK", "application/json", body_out, (size_t)bn, NULL);
         return;
     }
     if (strcmp(path, "/probe") == 0) {
         char probe_copy[PROBE_JSON_CAP];
         snapshot_probe(probe_copy, sizeof(probe_copy), NULL);
-        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy));
+        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy), NULL);
         return;
     }
     if (strcmp(path, "/probe/run") == 0) {
         run_probes("manual");
         char probe_copy[PROBE_JSON_CAP];
         snapshot_probe(probe_copy, sizeof(probe_copy), NULL);
-        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy));
+        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy), NULL);
         return;
     }
     if (strcmp(path, "/debug/recent") == 0) {
         char recent[16384];
         build_recent_json(recent, sizeof(recent));
-        send_response_bin(fd, 200, "OK", "application/json", recent, strlen(recent));
+        send_response_bin(fd, 200, "OK", "application/json", recent, strlen(recent), NULL);
         return;
     }
 
@@ -696,6 +819,12 @@ static void handle_request(int fd, const char *peer_ip) {
     }
     size_t out_len = out.len;
     const char *out_data = out.buf ? out.buf : "";
+    u64 ms = ticks_to_ms(svcGetSystemTick() - tick0);
+    int send_ok = 1;
+    u64 send_ms = send_response_bin(fd, status, status_reason(status), ctype, out_data, out_len, &send_ok);
+    // ms = time spent serving the request, send = time spent writing the
+    // response to the client. A large send value means the client or the
+    // loopback path is delaying the response, not the bridge.
     if (status == 200 && strlen(norm_path) <= 48) {
         // Keep a short preview in the log for non-media API requests.
         char prev[160];
@@ -706,13 +835,15 @@ static void handle_request(int fd, const char *peer_ip) {
             prev[o++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
         }
         prev[o] = '\0';
-        u64 ms = (svcGetSystemTick() - tick0) * 1000ULL / 19200000ULL;
-        log_line("RESP %d len=%zu ct=%s ms=%llu body=%s", status, out_len, ctype, (unsigned long long)ms, prev);
+        log_line_deferred("RESP %d len=%zu ct=%s ms=%llu send=%llu%s body=%s", status, out_len, ctype,
+                          (unsigned long long)ms, (unsigned long long)send_ms,
+                          send_ok ? "" : " sendfail", prev);
     } else {
-        u64 ms = (svcGetSystemTick() - tick0) * 1000ULL / 19200000ULL;
-        log_line("RESP %d len=%zu ct=%s ms=%llu", status, out_len, ctype, (unsigned long long)ms);
+        log_line_deferred("RESP %d len=%zu ct=%s ms=%llu send=%llu%s", status, out_len, ctype,
+                          (unsigned long long)ms, (unsigned long long)send_ms,
+                          send_ok ? "" : " sendfail");
     }
-    send_response_bin(fd, status, status_reason(status), ctype, out_data, out_len);
+    if (!send_ok) log_line("http: response send failed (status=%d len=%zu)", status, out_len);
     sb_free(&out);
 }
 
@@ -731,6 +862,31 @@ static void load_mode(void) {
     if (strcmp(g_mode, "none") && strcmp(g_mode, "init") && strcmp(g_mode, "init1") &&
         strcmp(g_mode, "bsd_s") && strcmp(g_mode, "listen") && strcmp(g_mode, "serve")) {
         snprintf(g_mode, sizeof(g_mode), "serve");
+    }
+}
+
+// Parse kill switches from /kaihen/crunchybridge-opts.txt (optional file).
+static void load_opts(void) {
+    char raw[512];
+    int n = sd_read_file(OPTS_PATH, raw, sizeof(raw));
+    if (n <= 0) return;
+    char opts[512];
+    snprintf(opts, sizeof(opts), "%s", raw);
+    int changed = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(opts, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+        for (char *p = tok; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+        if (strcmp(tok, "no-nodelay") == 0) { g_opt.nodelay = false; changed = 1; }
+        else if (strcmp(tok, "no-single-send") == 0) { g_opt.single_send = false; changed = 1; }
+        else if (strcmp(tok, "no-100continue") == 0) { g_opt.nudge_100 = false; changed = 1; }
+        else if (strcmp(tok, "xl-cards") == 0) { g_opt.xl_cards = true; changed = 1; }
+        else if (strcmp(tok, "sync-log") == 0) { g_opt.sync_log = true; changed = 1; }
+    }
+    wasabi_set_card_cover_xl(g_opt.xl_cards);
+    if (changed) {
+        log_line("opts: nodelay=%d single_send=%d nudge100=%d xl_cards=%d sync_log=%d",
+                 g_opt.nodelay ? 1 : 0, g_opt.single_send ? 1 : 0, g_opt.nudge_100 ? 1 : 0,
+                 g_opt.xl_cards ? 1 : 0, g_opt.sync_log ? 1 : 0);
     }
 }
 
@@ -844,11 +1000,12 @@ int main(void) {
     snprintf(g_probe_json, sizeof(g_probe_json), "{\"status\":\"not_run\",\"hint\":\"GET /probe/run\"}");
 
     fs_init_storage();
-    log_line("crunchybridge plugin phase1 starting (heap=%zu, sd=%s)",
-             (size_t)__nx_heap_size, g_sd_ok ? "ok" : "unavailable");
+    log_line("crunchybridge plugin phase1 starting (heap=%zu, sd=%s, tick=%lluHz)",
+             (size_t)__nx_heap_size, g_sd_ok ? "ok" : "unavailable", (unsigned long long)tick_hz());
 
     load_mode();
     log_line("mode=%s", g_mode);
+    load_opts();
 
     if (strcmp(g_mode, "none") == 0) {
         rc = svcSignalEvent(ready);
@@ -899,7 +1056,7 @@ int main(void) {
     log_line("pmdmntInitialize -> 0x%x (app watch %s)", (unsigned)pm_rc,
              g_pm_ready ? "on" : "off");
 
-    const u64 ticks_per_ms = 19200ULL;
+    const u64 ticks_per_ms = tick_hz() / 1000ULL;
     u64 last_activity = svcGetSystemTick();
     bool upstream_closed = false;
     bool quiet_idle = false;
@@ -967,6 +1124,8 @@ int main(void) {
             continue;
         }
         if (pr == 0) {
+            // Idle tick: let buffered log lines reach the SD card.
+            log_flush();
             if (!listener_alive()) {
                 log_line("net: listener disappeared during idle -> reopening");
                 reopen_listener("listener missing");
@@ -1031,6 +1190,19 @@ int main(void) {
         app_logged = false;
         last_activity = svcGetSystemTick();
         set_blocking(fd);
+        // Send response segments as they are written instead of coalescing
+        // behind an acknowledgement; on a loopback connection that ack can be
+        // delayed by well over 100 ms.
+        if (g_opt.nodelay) {
+            int one = 1;
+            if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
+                static bool nodelay_warned = false;
+                if (!nodelay_warned) {
+                    nodelay_warned = true;
+                    log_line("net: TCP_NODELAY failed errno=%d (continuing without it)", errno);
+                }
+            }
+        }
         char ip[32] = "?";
         char *ipstr = inet_ntoa(peer.sin_addr);
         if (ipstr) snprintf(ip, sizeof(ip), "%s", ipstr);

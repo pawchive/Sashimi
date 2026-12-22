@@ -6,6 +6,10 @@
 #include "provider.h"
 
 void wasabi_append_images(StrBuf *sb, const MediaInfo *m);
+// Same map with the extraLarge cover (series detail page).
+void wasabi_append_images_hi(StrBuf *sb, const MediaInfo *m);
+// 0 = AniList "large" covers on grid cards (default), 1 = "extraLarge".
+void wasabi_set_card_cover_xl(int use_extra_large);
 void wasabi_series_object(StrBuf *sb, const MediaInfo *m);
 void wasabi_series_info_v2(StrBuf *sb, const MediaInfo *m);
 void wasabi_season_object(StrBuf *sb, const MediaInfo *m);

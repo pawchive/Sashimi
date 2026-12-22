@@ -37,6 +37,7 @@ Logs: `sdmc:/kaihen/crunchybridge.log`
 | `/kaihen/cache/` | Cached responses (safe to delete) |
 | `/kaihen/crunchybridge-watchlist.tsv` | Watchlist |
 | `/kaihen/crunchybridge-playheads.tsv` | Resume positions |
+| `/kaihen/crunchybridge-opts.txt` | Optional kill switches (create it yourself), one token per line: `no-nodelay`, `no-single-send`, `no-100continue`, `xl-cards`, `sync-log` |
 
 Also answers `http://<console-ip>:8000/health` and `/debug/recent`.
 Also answers `http://<console-ip>:8000/health` and `/debug/recent`.
