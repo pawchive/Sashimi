@@ -222,20 +222,27 @@ int hls_session_has_sub(HlsSession *s) {
 
 static HlsSession *session_find_or_alloc(const char *eid) {
     time_t now = time(NULL);
-    HlsSession *oldest = NULL;
+    HlsSession *oldest_used = NULL;
+    HlsSession *free_slot = NULL;
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (g_sessions[i].used && strcmp(g_sessions[i].eid, eid) == 0) {
             g_sessions[i].last_used = now;
             return &g_sessions[i];
         }
         if (g_sessions[i].used) {
-            if (!oldest || g_sessions[i].last_used < oldest->last_used) oldest = &g_sessions[i];
-        } else if (!oldest) {
-            oldest = &g_sessions[i];
+            if (!oldest_used || g_sessions[i].last_used < oldest_used->last_used)
+                oldest_used = &g_sessions[i];
+        } else if (!free_slot) {
+            free_slot = &g_sessions[i];
         }
     }
-    if (oldest) session_free(oldest);
-    return oldest;
+    // Prefer an unused slot; only evict the least-recently-used session when
+    // all slots are full. (Previously a used slot could be selected as
+    // "oldest" before a free slot, so starting episode 2 evicted episode 1's
+    // session while the player was still finishing the last segment.)
+    HlsSession *slot = free_slot ? free_slot : oldest_used;
+    if (slot && slot->used) session_free(slot);
+    return slot;
 }
 
 HlsSession *hls_get_session(const char *eid) {
