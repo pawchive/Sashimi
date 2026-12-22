@@ -9,15 +9,13 @@ void wasabi_append_images(StrBuf *sb, const MediaInfo *m);
 void wasabi_series_object(StrBuf *sb, const MediaInfo *m);
 void wasabi_series_info_v2(StrBuf *sb, const MediaInfo *m);
 void wasabi_season_object(StrBuf *sb, const MediaInfo *m);
-void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const char *title,
-                           int duration_ms, const char *provider, const char *category,
-                           const char *ep_slug);
-void wasabi_episode_item(StrBuf *sb, const MediaInfo *m, int number, const char *title,
-                         int duration_ms, const char *provider, const char *category,
-                         const char *ep_slug);
-void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, int number, const char *title,
-                                   int duration_ms, const char *provider, const char *category,
-                                   const char *ep_slug);
+void wasabi_append_episode_images(StrBuf *sb, const MediaInfo *m, const char *image_url);
+void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
+                           const char *provider, const char *category, const char *ep_slug);
+void wasabi_episode_item(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
+                         const char *provider, const char *category, const char *ep_slug);
+void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
+                                   const char *provider, const char *category, const char *ep_slug);
 void wasabi_series_panel_episode_meta(StrBuf *sb, const MediaInfo *m);
 
 void wasabi_list_response(StrBuf *sb, const char *items_json_array);

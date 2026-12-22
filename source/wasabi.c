@@ -48,6 +48,18 @@ void wasabi_append_images(StrBuf *sb, const MediaInfo *m) {
     sb_putc(sb, '}');
 }
 
+void wasabi_append_episode_images(StrBuf *sb, const MediaInfo *m, const char *image_url) {
+    const char *cover = (m && m->cover_xl && m->cover_xl[0]) ? m->cover_xl :
+                        ((m && m->cover_large) ? m->cover_large : "");
+    const char *banner = (m && m->banner && m->banner[0]) ? m->banner : cover;
+    const char *thumb = (image_url && *image_url) ? image_url : cover;
+    sb_putc(sb, '{');
+    wjkey(sb, "thumbnail"); img_array(sb, thumb, 320, 180, "thumbnail"); sb_putc(sb, ',');
+    wjkey(sb, "poster_tall"); img_array(sb, cover, 210, 315, "poster_tall"); sb_putc(sb, ',');
+    wjkey(sb, "poster_wide"); img_array(sb, banner, 960, 540, "poster_wide");
+    sb_putc(sb, '}');
+}
+
 static void append_date(StrBuf *sb, const MediaInfo *m) {
     int y = m ? m->start_y : 0;
     int mo = m ? m->start_m : 0;
@@ -226,12 +238,12 @@ static void append_episode_versions(StrBuf *sb, const MediaInfo *m, int number, 
     sb_putc(sb, ']');
 }
 
-void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, int number, const char *title,
-                                   int duration_ms, const char *provider, const char *category,
-                                   const char *ep_slug) {
+void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
+                                   const char *provider, const char *category, const char *ep_slug) {
     if (!provider || !*provider) provider = "kaa";
     if (!category || !*category) category = "sub";
     if (!ep_slug || !*ep_slug) ep_slug = "kaa";
+    int number = (ep && ep->number > 0) ? ep->number : 1;
     int aid = m ? m->id : 0;
     char eid[256], sid[32], seid[40];
     build_episode_eids(m, number, provider, category, ep_slug, eid, sizeof(eid));
@@ -239,9 +251,10 @@ void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, int number, c
     snprintf(seid, sizeof(seid), "%d.1", aid);
     const char *stitle = media_title(m);
     char *stitle_slug = slugify_dup(stitle);
-    char *etitle_slug = slugify_dup(title ? title : "Episode");
+    int duration_ms = (ep && ep->duration_ms > 0) ? ep->duration_ms : 0;
     int dms = duration_ms > 0 ? duration_ms : ((m && m->duration) ? m->duration * 60000 : 24 * 60000);
     const char *audio = (strcmp(category, "dub") == 0) ? AUDIO_DUB : AUDIO_SUB;
+    const char *air = (ep && ep->air_date) ? ep->air_date : "";
     sb_putc(sb, '{');
     wjstr(sb, "series_id", sid); sb_putc(sb, ',');
     wjstr(sb, "series_title", stitle); sb_putc(sb, ',');
@@ -256,8 +269,10 @@ void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, int number, c
     char numbuf[24]; snprintf(numbuf, sizeof(numbuf), "%d", number);
     wjstr(sb, "episode", numbuf); sb_putc(sb, ',');
     wjintv(sb, "duration_ms", dms); sb_putc(sb, ',');
-    wjkey(sb, "upload_date"); append_date(sb, m); sb_putc(sb, ',');
-    wjstr(sb, "episode_air_date", ""); sb_putc(sb, ',');
+    wjkey(sb, "upload_date");
+    if (air && *air) sb_json_str(sb, air); else append_date(sb, m);
+    sb_putc(sb, ',');
+    wjstr(sb, "episode_air_date", air); sb_putc(sb, ',');
     wjstr(sb, "eligible_region", COUNTRY); sb_putc(sb, ',');
     wjstr(sb, "availability_starts", ""); sb_putc(sb, ',');
     wjstr(sb, "availability_ends", ""); sb_putc(sb, ',');
@@ -281,22 +296,23 @@ void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, int number, c
     wjstr(sb, "id", eid); sb_putc(sb, ',');
     wjstr(sb, "mediaId", eid);
     sb_putc(sb, '}');
-    (void)etitle_slug;
     free(stitle_slug);
-    free(etitle_slug);
 }
 
-void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const char *title,
-                           int duration_ms, const char *provider, const char *category,
-                           const char *ep_slug) {
+void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
+                           const char *provider, const char *category, const char *ep_slug) {
     if (!provider || !*provider) provider = "kaa";
     if (!category || !*category) category = "sub";
     if (!ep_slug || !*ep_slug) ep_slug = "kaa";
-    if (!title || !*title) {
-        static char tbuf[32];
-        snprintf(tbuf, sizeof(tbuf), "Episode %d", number);
-        title = tbuf;
-    }
+    int number = (ep && ep->number > 0) ? ep->number : 1;
+    char tbuf[48];
+    const char *title = (ep && ep->title && *ep->title) ? ep->title : NULL;
+    if (!title) { snprintf(tbuf, sizeof(tbuf), "Episode %d", number); title = tbuf; }
+    const char *desc_src = (ep && ep->description && *ep->description) ? ep->description :
+                           (m ? m->description : "");
+    const char *air = (ep && ep->air_date) ? ep->air_date : "";
+    const char *image_url = (ep && ep->image_url && *ep->image_url) ? ep->image_url : NULL;
+    int duration_ms = (ep && ep->duration_ms > 0) ? ep->duration_ms : 0;
     int aid = m ? m->id : 0;
     const char *stitle = media_title(m);
     char eid[256], sid[32], seid[40];
@@ -305,7 +321,7 @@ void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const cha
     snprintf(seid, sizeof(seid), "%d.1", aid);
     char *stitle_slug = slugify_dup(stitle);
     char *etitle_slug = slugify_dup(title);
-    char *desc = clean_desc_dup(m ? m->description : "");
+    char *desc = clean_desc_dup(desc_src);
     int dms = duration_ms > 0 ? duration_ms : ((m && m->duration) ? m->duration * 60000 : 24 * 60000);
     const char *audio = (strcmp(category, "dub") == 0) ? AUDIO_DUB : AUDIO_SUB;
     char streams_link[300];
@@ -333,7 +349,7 @@ void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const cha
     wjstr(sb, "eligible_region", COUNTRY); sb_putc(sb, ',');
     wjboolv(sb, "is_mature", m ? m->is_adult : 0); sb_putc(sb, ',');
     wjstr(sb, "next_episode_title", ""); sb_putc(sb, ',');
-    wjkey(sb, "images"); wasabi_append_images(sb, m); sb_putc(sb, ',');
+    wjkey(sb, "images"); wasabi_append_episode_images(sb, m, image_url); sb_putc(sb, ',');
     wjstr(sb, "series_id", sid); sb_putc(sb, ',');
     wjstr(sb, "title", title); sb_putc(sb, ',');
     wjstr(sb, "episode_title", title); sb_putc(sb, ',');
@@ -359,13 +375,15 @@ void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const cha
     wjboolv(sb, "hd_flag", 1); sb_putc(sb, ',');
     wjboolv(sb, "is_dubbed", 1); sb_putc(sb, ',');
     wjboolv(sb, "mature_blocked", 0); sb_putc(sb, ',');
-    wjkey(sb, "upload_date"); append_date(sb, m); sb_putc(sb, ',');
+    wjkey(sb, "upload_date");
+    if (air && *air) sb_json_str(sb, air); else append_date(sb, m);
+    sb_putc(sb, ',');
     wjstr(sb, "next_episode_id", ""); sb_putc(sb, ',');
     wjstr(sb, "series_slug_title", stitle_slug); sb_putc(sb, ',');
     wjkey(sb, "versions"); append_episode_versions(sb, m, number, provider, ep_slug); sb_putc(sb, ',');
     wjstr(sb, "audio_locale", audio); sb_putc(sb, ',');
     wjstr(sb, "episode", numbuf); sb_putc(sb, ',');
-    wjstr(sb, "episode_air_date", ""); sb_putc(sb, ',');
+    wjstr(sb, "episode_air_date", air); sb_putc(sb, ',');
     wjkey(sb, "extended_maturity_rating"); sb_puts(sb, "{}"); sb_putc(sb, ',');
     wjstr(sb, "production_episode_id", eid); sb_putc(sb, ',');
     wjstr(sb, "channel_id", "crunchyroll"); sb_putc(sb, ',');
@@ -378,36 +396,48 @@ void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const cha
     wjstr(sb, "type", "episode"); sb_putc(sb, ',');
     wjkey(sb, "last_public"); append_date(sb, m); sb_putc(sb, ',');
     wjkey(sb, "episode_metadata");
-    wasabi_episode_panel_metadata(sb, m, number, title, dms, provider, category, ep_slug);
+    wasabi_episode_panel_metadata(sb, m, ep, provider, category, ep_slug);
     sb_putc(sb, '}');
     free(stitle_slug); free(etitle_slug); free(desc);
 }
 
-void wasabi_episode_item(StrBuf *sb, const MediaInfo *m, int number, const char *title,
-                         int duration_ms, const char *provider, const char *category,
-                         const char *ep_slug) {
+void wasabi_episode_item(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
+                         const char *provider, const char *category, const char *ep_slug) {
+    int number = (ep && ep->number > 0) ? ep->number : 1;
     char eid[256], lrk[320];
     build_episode_eids(m, number, provider, category, ep_slug, eid, sizeof(eid));
     snprintf(lrk, sizeof(lrk), "/cms/v2/en-US/episodes/%s", eid);
-    const char *etitle = (title && *title) ? title : "Episode";
-    char tbuf[32];
-    if (!title || !*title) { snprintf(tbuf, sizeof(tbuf), "Episode %d", number); etitle = tbuf; }
+    char tbuf[48];
+    const char *etitle = (ep && ep->title && *ep->title) ? ep->title : NULL;
+    if (!etitle) { snprintf(tbuf, sizeof(tbuf), "Episode %d", number); etitle = tbuf; }
+    const char *image_url = (ep && ep->image_url && *ep->image_url) ? ep->image_url : NULL;
     sb_putc(sb, '{');
     wjstr(sb, "id", eid); sb_putc(sb, ',');
     wjstr(sb, "title", etitle); sb_putc(sb, ',');
     wjstr(sb, "type", "episode"); sb_putc(sb, ',');
     wjstr(sb, "linked_resource_key", lrk); sb_putc(sb, ',');
-    wjkey(sb, "images"); wasabi_append_images(sb, m); sb_putc(sb, ',');
+    wjkey(sb, "images"); wasabi_append_episode_images(sb, m, image_url); sb_putc(sb, ',');
     wjkey(sb, "episode_metadata");
-    wasabi_episode_panel_metadata(sb, m, number, etitle, duration_ms, provider, category, ep_slug);
+    wasabi_episode_panel_metadata(sb, m, ep, provider, category, ep_slug);
     sb_putc(sb, ',');
     wjkey(sb, "__links__"); sb_puts(sb, "{}");
     sb_putc(sb, '}');
 }
 
+static void synthetic_provider_episode(ProviderEpisode *ep, int number, const MediaInfo *m) {
+    memset(ep, 0, sizeof(*ep));
+    ep->number = number;
+    ep->duration_ms = (m && m->duration) ? m->duration * 60000 : 0;
+    char *t = (char *)malloc(32);
+    if (t) snprintf(t, 32, "Episode %d", number);
+    ep->title = t;
+}
+
 void wasabi_series_panel_episode_meta(StrBuf *sb, const MediaInfo *m) {
-    int dms = (m && m->duration) ? m->duration * 60000 : 24 * 60000;
-    wasabi_episode_panel_metadata(sb, m, 1, "Episode 1", dms, "kaa", "sub", "kaa-1");
+    ProviderEpisode ep;
+    synthetic_provider_episode(&ep, 1, m);
+    wasabi_episode_panel_metadata(sb, m, &ep, "kaa", "sub", "kaa-1");
+    free(ep.title);
 }
 
 void wasabi_browse_object_series(StrBuf *sb, const MediaInfo *m) {
@@ -415,9 +445,10 @@ void wasabi_browse_object_series(StrBuf *sb, const MediaInfo *m) {
 }
 
 void wasabi_browse_object_episode(StrBuf *sb, const MediaInfo *m, int number) {
-    char title[64];
-    snprintf(title, sizeof(title), "Episode %d", number);
-    wasabi_episode_object(sb, m, number, title, 0, "kaa", "sub", "kaa-1");
+    ProviderEpisode ep;
+    synthetic_provider_episode(&ep, number, m);
+    wasabi_episode_object(sb, m, &ep, "kaa", "sub", "kaa-1");
+    free(ep.title);
 }
 
 // ---------------------------------------------------------------- containers

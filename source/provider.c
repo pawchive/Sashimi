@@ -3,6 +3,7 @@
 #include "cache.h"
 #include "json.h"
 #include "util.h"
+#include "plog.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -394,6 +395,7 @@ void kaa_episodes_free(KaaEpisode *eps, int count) {
     if (!eps) return;
     for (int i = 0; i < count; i++) {
         free(eps[i].slug); free(eps[i].title);
+        free(eps[i].description); free(eps[i].image_url); free(eps[i].air_date);
     }
     free(eps);
 }
@@ -612,6 +614,14 @@ static int kaa_parse_episode_page(const JVal *root, KaaEpisode **arr, int *count
         ep->slug = str_dup(slug);
         ep->title = str_dup(jstr(jobj_get(e, "title"), ""));
         ep->duration_ms = (int)jint(jobj_get(e, "duration_ms"), 0);
+        const JVal *th = jobj_get(e, "thumbnail");
+        const char *hq = th ? jstr(jobj_get(th, "hq"), NULL) : NULL;
+        if (hq && *hq) {
+            char ibuf[640];
+            if (str_starts_with(hq, "http")) snprintf(ibuf, sizeof(ibuf), "%s", hq);
+            else snprintf(ibuf, sizeof(ibuf), "https://kaa.al/image/thumbnail/%s.jpg", hq);
+            ep->image_url = str_dup(ibuf);
+        }
     }
     return 0;
 }
@@ -648,6 +658,9 @@ int kaa_fetch_episodes(const char *slug, int aid_hint, KaaEpisode **out_eps, int
                     cp[k].number = g_ep_cache[i].eps[k].number;
                     cp[k].slug = str_dup(g_ep_cache[i].eps[k].slug);
                     cp[k].title = str_dup(g_ep_cache[i].eps[k].title);
+                    cp[k].description = g_ep_cache[i].eps[k].description ? str_dup(g_ep_cache[i].eps[k].description) : NULL;
+                    cp[k].image_url = g_ep_cache[i].eps[k].image_url ? str_dup(g_ep_cache[i].eps[k].image_url) : NULL;
+                    cp[k].air_date = g_ep_cache[i].eps[k].air_date ? str_dup(g_ep_cache[i].eps[k].air_date) : NULL;
                     cp[k].duration_ms = g_ep_cache[i].eps[k].duration_ms;
                 }
                 *out_eps = cp; *out_count = n; return 0;
@@ -689,6 +702,9 @@ int kaa_fetch_episodes(const char *slug, int aid_hint, KaaEpisode **out_eps, int
             cp[k].number = arr[k].number;
             cp[k].slug = str_dup(arr[k].slug);
             cp[k].title = str_dup(arr[k].title);
+            cp[k].description = arr[k].description ? str_dup(arr[k].description) : NULL;
+            cp[k].image_url = arr[k].image_url ? str_dup(arr[k].image_url) : NULL;
+            cp[k].air_date = arr[k].air_date ? str_dup(arr[k].air_date) : NULL;
             cp[k].duration_ms = arr[k].duration_ms;
         }
         *out_eps = cp; *out_count = count; return 0;
@@ -872,6 +888,877 @@ const KaaSubtitle *kruss_pick_english(const KrussInfo *ki) {
     return NULL;
 }
 
+// ---------------------------------------------------------------- episode metadata enrichment
+// Merged per-episode metadata (title/description/thumbnail/air date/duration) drawn from
+// Crunchyroll's public beta API (best for Crunchyroll simulcasts), AniZip/TVDB (mapped
+// shows) and TVMaze (English titles/summaries fallback). KAA episode thumbnails are
+// already attached by kaa_parse_episode_page(). Merged results are persisted in the SD
+// cache ("emeta:<aid>") for a few hours.
+
+typedef struct {
+    char *title;
+    char *description;
+    char *image_url;
+    char *air_date;
+    char *alt_title;
+    int duration_ms;
+} EpsMeta;
+
+static void meta_set_str(char **dst, const char *src) {
+    if (!src || !*src) return;
+    char *nd = str_dup(src);
+    if (!nd) return;
+    free(*dst);
+    *dst = nd;
+}
+
+static void meta_trim_copy(char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    while (n && ((unsigned char)s[n - 1] <= 0x20)) s[--n] = '\0';
+    char *p = s;
+    while (*p && (unsigned char)*p <= 0x20) p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static void meta_free_all(EpsMeta *meta, int max_num) {
+    if (!meta) return;
+    for (int i = 0; i <= max_num; i++) {
+        free(meta[i].title); free(meta[i].description); free(meta[i].image_url);
+        free(meta[i].air_date); free(meta[i].alt_title);
+    }
+    free(meta);
+}
+
+// Copy the part of `s` before a season suffix / trailing (year) marker.
+static char *strip_title_suffix_dup(const char *s) {
+    if (!s) return NULL;
+    char *copy = str_dup(s);
+    if (!copy) return NULL;
+    meta_trim_copy(copy);
+    // Strip a trailing parenthetical containing digits or season/tv/ova etc.
+    for (int guard = 0; guard < 3; guard++) {
+        size_t n = strlen(copy);
+        while (n && (copy[n - 1] == '!' || copy[n - 1] == '.' || copy[n - 1] == ' ')) copy[--n] = '\0';
+        if (n < 4 || copy[n - 1] != ')') break;
+        char *open = strrchr(copy, '(');
+        if (!open) break;
+        int interesting = 0;
+        for (char *p = open; *p; p++) if (*p >= '0' && *p <= '9') interesting = 1;
+        if (!interesting) break;
+        *open = '\0';
+        meta_trim_copy(copy);
+        n = strlen(copy);
+        while (n && (copy[n - 1] == '!' || copy[n - 1] == '.' || copy[n - 1] == ' ')) copy[--n] = '\0';
+    }
+    // Strip a season marker: " Season 3", " 3rd Season", " Final Season", " Cour 2" etc.
+    char *low = str_lower_dup(copy);
+    if (low) {
+        const char *pats[] = { " season ", " final season", " cour ", " part " };
+        int cut = -1;
+        for (int pi = 0; pi < 4; pi++) {
+            const char *needle = pats[pi];
+            const char *hit = NULL;
+            const char *scan = low;
+            while ((scan = strstr(scan, needle)) != NULL) { hit = scan; scan++; }
+            if (hit && hit > low + 2 && (cut < 0 || (int)(hit - low) < cut)) {
+                // "part" could be legitimate words; only strip when followed by a digit.
+                if (pi == 3) {
+                    const char *q = hit + strlen(needle);
+                    while (*q == ' ') q++;
+                    if (!(*q >= '0' && *q <= '9')) continue;
+                }
+                cut = (int)(hit - low);
+            }
+        }
+        // Ordinal season like " 2nd Season", " 3rd Season"
+        if (cut < 0) {
+            const char *scan = low;
+            while ((scan = strchr(scan, ' ')) != NULL) {
+                const char *q = scan + 1;
+                if (*q >= '1' && *q <= '9') {
+                    q++;
+                    if (*q >= '0' && *q <= '9') q++;
+                    if ((strncmp(q, "st season", 9) == 0) || (strncmp(q, "nd season", 9) == 0) ||
+                        (strncmp(q, "rd season", 9) == 0) || (strncmp(q, "th season", 9) == 0)) {
+                        if ((int)(scan - low) > 2) { cut = (int)(scan - low); break; }
+                    }
+                }
+                scan++;
+            }
+        }
+        if (cut > 2) {
+            copy[cut] = '\0';
+            meta_trim_copy(copy);
+        }
+        free(low);
+    }
+    size_t n = strlen(copy);
+    while (n && (copy[n - 1] == ':' || copy[n - 1] == '-' || copy[n - 1] == '!' || copy[n - 1] == '.' || copy[n - 1] == ' '))
+        copy[--n] = '\0';
+    if (n < 2) { free(copy); return NULL; }
+    return copy;
+}
+
+static int parse_season_hint(const char *s) {
+    if (!s || !*s) return 0;
+    char *low = str_lower_dup(s);
+    if (!low) return 0;
+    int hint = 0;
+    const char *p = low;
+    while (*p) {
+        const char *hit = strstr(p, "season");
+        if (!hit) break;
+        const char *q = hit + 6;
+        while (*q == ' ') q++;
+        if (*q >= '1' && *q <= '9') {
+            hint = atoi(q);
+            break;
+        }
+        // "3rd season" => number precedes "season"
+        const char *b = hit;
+        while (b > low && b[-1] == ' ') b--;
+        if (b > low) {
+            const char *e = b;
+            while (e > low && e[-1] >= '0' && e[-1] <= '9') e--;
+            if (e < b && b - e <= 2) {
+                const char *ord = (b - low >= 2) ? (b - 2) : low;
+                if (b - low >= 2 && (strncmp(ord, "st", 2) == 0 || strncmp(ord, "nd", 2) == 0 ||
+                                     strncmp(ord, "rd", 2) == 0 || strncmp(ord, "th", 2) == 0)) {
+                    hint = atoi(e);
+                    if (hint > 0) break;
+                }
+            }
+        }
+        p = hit + 6;
+    }
+    if (!hint) {
+        // Japanese "第N期"
+        const char *ji = strstr(s, "\xE7\xAC\xAC");
+        while (ji) {
+            const char *q = ji + 3;
+            if (*q >= '0' && *q <= '9') {
+                hint = atoi(q);
+                break;
+            }
+            ji = strstr(ji + 3, "\xE7\xAC\xAC");
+        }
+    }
+    free(low);
+    return hint;
+}
+
+// ---------------------------------------------------------------- Crunchyroll beta API
+#define CR_BASE "https://beta-api.crunchyroll.com"
+static char g_cr_token[2048];
+static time_t g_cr_token_exp = 0;
+
+static int cr_ensure_token(void) {
+    time_t now = time(NULL);
+    if (g_cr_token[0] && now + 60 < g_cr_token_exp) return 0;
+    const char *body =
+        "grant_type=client_id&scope=offline_access"
+        "&device_id=7f2b1c9a-4d3e-4a5b-8c6d-9e0f1a2b3c4d"
+        "&device_type=Chrome%20on%20Windows&device_name=Switch";
+    const char *hdrs[] = {
+        "Authorization: Basic Y3Jfd2ViOg==",
+        "Content-Type: application/x-www-form-urlencoded",
+        "Accept: application/json",
+    };
+    HttpResponse r;
+    int rc = http_request("POST", CR_BASE "/auth/v1/token", hdrs, 3, body, strlen(body), 20, &r);
+    if (rc != 0 || r.status != 200) {
+        plog("cr: token failed rc=%d status=%ld err=%s", rc, r.status, r.error);
+        http_response_free(&r);
+        return -1;
+    }
+    Arena a; arena_init(&a);
+    JVal *root = json_parse(&a, r.data, r.len);
+    const char *tok = root ? jstr(jobj_get(root, "access_token"), NULL) : NULL;
+    int exp = root ? (int)jint(jobj_get(root, "expires_in"), 3600) : 3600;
+    if (!tok || !*tok) {
+        plog("cr: token parse failed len=%zu", r.len);
+        arena_free(&a); http_response_free(&r);
+        return -1;
+    }
+    snprintf(g_cr_token, sizeof(g_cr_token), "%s", tok);
+    g_cr_token_exp = now + (exp > 120 ? exp : 120);
+    plog("cr: token ok len=%zu exp=%d", strlen(g_cr_token), exp);
+    arena_free(&a);
+    http_response_free(&r);
+    return 0;
+}
+
+static int cr_api_get(const char *path, Arena *a, JVal **out_root) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (cr_ensure_token() != 0) return -1;
+        char auth[2200];
+        snprintf(auth, sizeof(auth), "Authorization: Bearer %s", g_cr_token);
+        const char *hdrs[] = { auth, "Accept: application/json" };
+        char url[1600];
+        snprintf(url, sizeof(url), "%s%s", CR_BASE, path);
+        HttpResponse r;
+        int rc = http_request("GET", url, hdrs, 2, NULL, 0, 20, &r);
+        if (rc != 0) {
+            plog("cr: GET %s curl rc=%d err=%s", path, rc, r.error);
+            http_response_free(&r);
+            return -1;
+        }
+        if (r.status == 401 && attempt == 0) {
+            g_cr_token[0] = 0; g_cr_token_exp = 0;
+            http_response_free(&r);
+            continue;
+        }
+        if (r.status != 200) {
+            plog("cr: GET %s status=%ld len=%zu", path, r.status, r.len);
+            http_response_free(&r);
+            return -1;
+        }
+        JVal *root = json_parse(a, r.data, r.len);
+        http_response_free(&r);
+        if (!root) { plog("cr: GET %s json parse failed", path); return -1; }
+        *out_root = root;
+        return 0;
+    }
+    return -1;
+}
+
+static double cr_title_sim(const char *cand_title, const MediaInfo *m) {
+    if (!cand_title || !*cand_title || !m) return 0.0;
+    const char *full[2] = { m->title_en, m->title_romaji };
+    double best = 0.0;
+    for (int i = 0; i < 2; i++) {
+        if (!full[i] || !*full[i]) continue;
+        double s = dice_coeff(cand_title, full[i]);
+        if (s > best) best = s;
+        char *base = strip_title_suffix_dup(full[i]);
+        if (base) {
+            s = dice_coeff(cand_title, base);
+            if (s > best) best = s;
+            free(base);
+        }
+    }
+    return best;
+}
+
+static char *cr_clean_episode_title(const char *raw, int seq) {
+    if (!raw) return NULL;
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncasecmp(p, "Episode ", 8) == 0) {
+        const char *q = p + 8;
+        int digits = 0;
+        while (*q >= '0' && *q <= '9') { q++; digits++; }
+        if (digits) {
+            const char *after = q;
+            while (*after == ' ') after++;
+            if (*after == ':' || *after == '-' || *after == '.') {
+                after++;
+                while (*after == ' ') after++;
+                if (*after) p = after;
+            }
+        }
+    }
+    char *copy = str_dup(p);
+    if (!copy) return NULL;
+    meta_trim_copy(copy);
+    if (!*copy) { free(copy); return NULL; }
+    (void)seq;
+    return copy;
+}
+
+// Pick the best 600x338-ish thumbnail source from a Crunchyroll images object.
+static char *cr_pick_thumb(const JVal *images) {
+    if (!images) return NULL;
+    const JVal *th = jobj_get(images, "thumbnail");
+    if (!th) th = images;
+    if (!th) return NULL;
+    const char *best = NULL;
+    int best_score = -1000000;
+    for (int outer = 0; outer < jlen(th); outer++) {
+        const JVal *a = jidx(th, (size_t)outer);
+        if (!a) continue;
+        int inner_n = (a->type == J_ARR) ? jlen(a) : 1;
+        for (int inner = 0; inner < inner_n; inner++) {
+            const JVal *obj = (a->type == J_ARR) ? jidx(a, (size_t)inner) : a;
+            if (!obj || obj->type != J_OBJ) continue;
+            const char *src = jstr(jobj_get(obj, "source"), NULL);
+            if (!src || !*src) continue;
+            int w = (int)jint(jobj_get(obj, "width"), 0);
+            int score;
+            if (w == 600) score = 100000;
+            else if (w >= 480 && w <= 800) score = 50000 - (w > 600 ? w - 600 : 600 - w) * 10;
+            else if (w > 0) score = 10000 - (w > 600 ? w - 600 : 600 - w);
+            else score = 1;
+            if (score > best_score) { best_score = score; best = src; }
+        }
+    }
+    return best ? str_dup(best) : NULL;
+}
+
+static char *cr_date_to_iso(const char *d) {
+    if (!d || !*d) return NULL;
+    size_t n = strlen(d);
+    if (n == 10 && d[4] == '-' && d[7] == '-') {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%sT00:00:00Z", d);
+        return str_dup(buf);
+    }
+    return str_dup(d);
+}
+
+// Apply Crunchyroll episode metadata (search series, pick season, fetch episodes).
+// Returns 1 if at least one episode metadata field was merged into meta[].
+static int cr_apply_meta(const MediaInfo *m, int n_eps, int max_num, EpsMeta *meta) {
+    if (!m || n_eps <= 0 || max_num <= 0) return 0;
+    char queries[6][256];
+    int nq = 0;
+    const char *raw_titles[2] = { m->title_en, m->title_romaji };
+    for (int ti = 0; ti < 2; ti++) {
+        const char *t = raw_titles[ti];
+        if (!t || !*t) continue;
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%s", t);
+        meta_trim_copy(buf);
+        if (!*buf) continue;
+        int dup = 0;
+        for (int i = 0; i < nq; i++) if (str_ieq(queries[i], buf)) dup = 1;
+        if (!dup && nq < 6) snprintf(queries[nq++], 256, "%s", buf);
+        char *base = strip_title_suffix_dup(t);
+        if (base && *base) {
+            dup = 0;
+            for (int i = 0; i < nq; i++) if (str_ieq(queries[i], base)) dup = 1;
+            if (!dup && nq < 6) snprintf(queries[nq++], 256, "%s", base);
+            free(base);
+        }
+    }
+    if (nq == 0) return 0;
+
+    struct CrCand { char id[32]; char title[160]; double sim; };
+    struct CrCand cands[48];
+    int nc = 0;
+    for (int qi = 0; qi < nq; qi++) {
+        char *qs = url_encode(queries[qi], 0);
+        if (!qs) continue;
+        char path[1400];
+        snprintf(path, sizeof(path), "/content/v2/discover/search?q=%s&type=series&limit=10&locale=en-US", qs);
+        free(qs);
+        Arena a; arena_init(&a);
+        JVal *root = NULL;
+        if (cr_api_get(path, &a, &root) == 0) {
+            const JVal *data = jobj_get(root, "data");
+            const JVal *items = NULL;
+            if (data && jlen(data) > 0) items = jobj_get(jidx(data, 0), "items");
+            for (int i = 0; items && i < jlen(items); i++) {
+                const JVal *it = jidx(items, (size_t)i);
+                const char *id = jstr(jobj_get(it, "id"), NULL);
+                const char *title = jstr(jobj_get(it, "title"), NULL);
+                if (!id || !*id || !title) continue;
+                double sim = cr_title_sim(title, m);
+                if (sim < 0.72) continue;
+                int found = -1;
+                for (int k = 0; k < nc; k++) if (strcmp(cands[k].id, id) == 0) { found = k; break; }
+                if (found >= 0) {
+                    if (sim > cands[found].sim) cands[found].sim = sim;
+                } else if (nc < 48) {
+                    snprintf(cands[nc].id, sizeof(cands[nc].id), "%s", id);
+                    snprintf(cands[nc].title, sizeof(cands[nc].title), "%s", title);
+                    cands[nc].sim = sim;
+                    nc++;
+                }
+            }
+        }
+        arena_free(&a);
+    }
+    if (nc == 0) {
+        plog("cr: aid=%d no match (queries=%d)", m->id, nq);
+        return 0;
+    }
+    for (int i = 1; i < nc; i++) {
+        struct CrCand key = cands[i];
+        int j = i - 1;
+        while (j >= 0 && cands[j].sim < key.sim) { cands[j + 1] = cands[j]; j--; }
+        cands[j + 1] = key;
+    }
+    int hint = parse_season_hint(m->title_en);
+    if (!hint) hint = parse_season_hint(m->title_romaji);
+    int best_try = nc < 4 ? nc : 4;
+    for (int ci = 0; ci < best_try; ci++) {
+        if (cands[ci].sim < 0.74) break;
+        Arena a; arena_init(&a);
+        char path[1400];
+        snprintf(path, sizeof(path), "/content/v2/cms/series/%s/seasons?locale=en-US", cands[ci].id);
+        JVal *sroot = NULL;
+        if (cr_api_get(path, &a, &sroot) != 0) { arena_free(&a); continue; }
+        const JVal *seasons = jobj_get(sroot, "data");
+        int ns = seasons ? jlen(seasons) : 0;
+        if (ns <= 0) { arena_free(&a); continue; }
+        int best_si = -1;
+        int best_score = -1000000;
+        for (int si = 0; si < ns; si++) {
+            const JVal *se = jidx(seasons, (size_t)si);
+            int snum = (int)jint(jobj_get(se, "season_number"), si + 1);
+            int neps = (int)jint(jobj_get(se, "number_of_episodes"), 0);
+            int score = 0;
+            int count_match = (neps == n_eps);
+            int hint_match = (hint > 0 && snum == hint);
+            int year_match = 0;
+            if (m->season_year > 0) {
+                const JVal *tags = jobj_get(se, "season_tags");
+                for (int ti = 0; tags && ti < jlen(tags); ti++) {
+                    const char *tag = jstr(jidx(tags, (size_t)ti), "");
+                    size_t tl = strlen(tag);
+                    if (tl >= 4) {
+                        int ty = atoi(tag + tl - 4);
+                        if (ty >= m->season_year - 1 && ty <= m->season_year + 1) year_match = 1;
+                    }
+                }
+            }
+            if (ns == 1) score += 100000;
+            if (count_match) score += 5000;
+            if (m->episodes > 0 && neps == m->episodes) score += 2000;
+            if (hint_match) score += 8000;
+            if (year_match) score += 500;
+            score += snum;
+            if (score > best_score) { best_score = score; best_si = si; }
+        }
+        if (best_si < 0) { arena_free(&a); continue; }
+        const JVal *bse = jidx(seasons, (size_t)best_si);
+        const char *season_id = jstr(jobj_get(bse, "id"), NULL);
+        int snum = (int)jint(jobj_get(bse, "season_number"), best_si + 1);
+        int neps = (int)jint(jobj_get(bse, "number_of_episodes"), 0);
+        if (!season_id || !*season_id) { arena_free(&a); continue; }
+        if (ns > 1 && !(neps == n_eps) && !(hint > 0 && snum == hint)) {
+            arena_free(&a);
+            continue;
+        }
+        // Fetch the season's episodes.
+        snprintf(path, sizeof(path), "/content/v2/cms/seasons/%s/episodes?locale=en-US", season_id);
+        Arena ea; arena_init(&ea);
+        JVal *eroot = NULL;
+        if (cr_api_get(path, &ea, &eroot) != 0) { arena_free(&ea); arena_free(&a); continue; }
+        const JVal *arr = jobj_get(eroot, "data");
+        if (!arr && eroot->type == J_ARR) arr = eroot;
+        int ne = arr ? jlen(arr) : 0;
+        if (ne <= 0) { arena_free(&ea); arena_free(&a); continue; }
+        // Year sanity check for multi-season candidates (guards against remakes).
+        if (m->season_year > 0) {
+            int any_dated = 0, year_close = 0;
+            for (int i = 0; i < ne; i++) {
+                const JVal *e = jidx(arr, (size_t)i);
+                const char *ad = jstr(jobj_get(e, "episode_air_date"), NULL);
+                if (ad && strlen(ad) >= 4) {
+                    int y = atoi(ad);
+                    if (y > 1900) { any_dated = 1; if (y >= m->season_year - 1 && y <= m->season_year + 1) year_close = 1; }
+                }
+            }
+            if (any_dated && !year_close) {
+                plog("cr: aid=%d candidate '%s' season %s rejected (year mismatch %d)",
+                     m->id, cands[ci].title, season_id, m->season_year);
+                arena_free(&ea); arena_free(&a);
+                continue;
+            }
+        }
+        int min_ep = 0;
+        for (int i = 0; i < ne; i++) {
+            const JVal *e = jidx(arr, (size_t)i);
+            int en = (int)jint(jobj_get(e, "episode_number"), 0);
+            if (en > 0 && (min_ep == 0 || en < min_ep)) min_ep = en;
+        }
+        int applied = 0;
+        for (int i = 0; i < ne; i++) {
+            const JVal *e = jidx(arr, (size_t)i);
+            if (jbool(jobj_get(e, "is_clip"), 0)) continue;
+            int seq = (int)jint(jobj_get(e, "sequence_number"), 0);
+            if (seq <= 0) {
+                int en = (int)jint(jobj_get(e, "episode_number"), 0);
+                seq = en > 0 ? en - min_ep + 1 : i + 1;
+            }
+            if (seq <= 0 || seq > max_num) continue;
+            EpsMeta *me = &meta[seq];
+            char *tt = cr_clean_episode_title(jstr(jobj_get(e, "title"), NULL), seq);
+            if (tt && *tt) { free(me->title); me->title = tt; applied = 1; } else free(tt);
+            const char *desc = jstr(jobj_get(e, "description"), NULL);
+            if (desc && *desc) { char *cd = clean_desc_dup(desc); if (cd && *cd) { free(me->description); me->description = cd; applied = 1; } else free(cd); }
+            char *img = cr_pick_thumb(jobj_get(e, "images"));
+            if (img && *img) { free(me->image_url); me->image_url = img; applied = 1; } else free(img);
+            const char *ad = jstr(jobj_get(e, "episode_air_date"), NULL);
+            if (!ad || !*ad) ad = jstr(jobj_get(e, "upload_date"), NULL);
+            char *iso = cr_date_to_iso(ad);
+            if (iso && *iso) { free(me->air_date); me->air_date = iso; applied = 1; } else free(iso);
+            int dms = (int)jint(jobj_get(e, "duration_ms"), 0);
+            if (dms > 0) { me->duration_ms = dms; applied = 1; }
+        }
+        plog("cr: aid=%d '%s' series=%s season=%s eps=%d applied=%d",
+             m->id, m->title_en ? m->title_en : "", cands[ci].id, season_id, ne, applied);
+        arena_free(&ea);
+        arena_free(&a);
+        if (applied) return 1;
+    }
+    plog("cr: aid=%d no usable season (cands=%d)", m->id, nc);
+    return 0;
+}
+
+// ---------------------------------------------------------------- AniZip (TVDB) episodes
+static const char *anizip_title_lookup(const JVal *t, const char *key) {
+    if (!t || t->type != J_OBJ || !key) return NULL;
+    const JVal *v = jobj_get(t, key);
+    const char *s = v ? jstr(v, NULL) : NULL;
+    return (s && *s) ? s : NULL;
+}
+
+static int anizip_apply_meta(const MediaInfo *m, int max_num, EpsMeta *meta) {
+    if (!m || m->id <= 0 || max_num <= 0) return 0;
+    char url[160];
+    snprintf(url, sizeof(url), "https://api.ani.zip/mappings?anilist_id=%d", m->id);
+    const char *hdrs[] = { "Accept: application/json" };
+    HttpResponse r;
+    int rc = http_request("GET", url, hdrs, 1, NULL, 0, 20, &r);
+    if (rc != 0 || r.status != 200) {
+        if (rc != 0 || r.status != 404) plog("az: aid=%d failed rc=%d status=%ld", m->id, rc, r.status);
+        http_response_free(&r);
+        return 0;
+    }
+    Arena a; arena_init(&a);
+    JVal *root = json_parse(&a, r.data, r.len);
+    http_response_free(&r);
+    if (!root) { plog("az: aid=%d json parse failed", m->id); arena_free(&a); return 0; }
+    const JVal *eps = jobj_get(root, "episodes");
+    int applied = 0;
+    for (int k = 0; eps && eps->type == J_OBJ && k < eps->count; k++) {
+        const char *key = eps->keys ? eps->keys[k] : NULL;
+        if (!key || !*key) continue;
+        int all_digits = 1;
+        for (const char *p = key; *p; p++) if (*p < '0' || *p > '9') { all_digits = 0; break; }
+        if (!all_digits) continue;
+        int num = atoi(key);
+        if (num <= 0 || num > max_num) continue;
+        const JVal *e = eps->items[k];
+        if (!e || e->type != J_OBJ) continue;
+        EpsMeta *me = &meta[num];
+        const JVal *tv = jobj_get(e, "title");
+        const char *ten = NULL, *talt = NULL;
+        if (tv && tv->type == J_STR) {
+            ten = jstr(tv, NULL);
+        } else if (tv && tv->type == J_OBJ) {
+            ten = anizip_title_lookup(tv, "en");
+            if (!ten) ten = anizip_title_lookup(tv, "x-jat");
+            static const char *alts[] = { "ja", "de", "fr", "es", "pt", "pt-BR", "it", "ru", "ko", "zh-Hans", "zh-Hant" };
+            for (int ai = 0; ai < (int)(sizeof(alts) / sizeof(alts[0])); ai++) {
+                const char *v = anizip_title_lookup(tv, alts[ai]);
+                if (v && *v) { talt = v; break; }
+            }
+        }
+        if (ten && *ten && (!me->title || !*me->title)) {
+            free(me->title); me->title = str_dup(ten); applied++;
+        }
+        if (talt && *talt && (!me->alt_title || !*me->alt_title)) {
+            free(me->alt_title); me->alt_title = str_dup(talt);
+        }
+        const char *ov = jstr(jobj_get(e, "overview"), NULL);
+        if (ov && *ov && (!me->description || !*me->description)) {
+            char *cd = clean_desc_dup(ov);
+            if (cd && *cd) { free(me->description); me->description = cd; applied++; } else free(cd);
+        }
+        const char *img = jstr(jobj_get(e, "image"), NULL);
+        if (img && *img && (!me->image_url || !*me->image_url)) {
+            me->image_url = str_dup(img); applied++;
+        }
+        if (!me->air_date || !*me->air_date) {
+            const char *ad = jstr(jobj_get(e, "airDate"), NULL);
+            char *iso = cr_date_to_iso(ad);
+            if (iso && *iso) { me->air_date = iso; applied++; } else free(iso);
+        }
+        int mins = (int)jint(jobj_get(e, "runtime"), 0);
+        if (mins <= 0) mins = (int)jint(jobj_get(e, "length"), 0);
+        if (mins > 0 && me->duration_ms <= 0) { me->duration_ms = mins * 60000; applied++; }
+    }
+    plog("az: aid=%d applied=%d", m->id, applied);
+    arena_free(&a);
+    return applied ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- TVMaze fallback
+static int tvmaze_is_anime(const JVal *show) {
+    if (!show) return 0;
+    const char *lang = jstr(jobj_get(show, "language"), "");
+    if (strstr(lang, "Japanese")) return 1;
+    const JVal *genres = jobj_get(show, "genres");
+    for (int i = 0; genres && i < jlen(genres); i++) {
+        const char *g = jstr(jidx(genres, (size_t)i), "");
+        if (str_ieq(g, "Anime")) return 1;
+    }
+    return 0;
+}
+
+static int tvmaze_apply_meta(const MediaInfo *m, int n_eps, int max_num, EpsMeta *meta) {
+    if (!m || max_num <= 0) return 0;
+    int hint = parse_season_hint(m->title_en);
+    if (!hint) hint = parse_season_hint(m->title_romaji);
+    const char *queries[2] = { m->title_en, m->title_romaji };
+    long show_id = 0;
+    char show_name[160] = "";
+    for (int qi = 0; qi < 2 && !show_id; qi++) {
+        if (!queries[qi] || !*queries[qi]) continue;
+        char *qs = url_encode(queries[qi], 0);
+        if (!qs) continue;
+        char url[1200];
+        snprintf(url, sizeof(url), "https://api.tvmaze.com/search/shows?q=%s", qs);
+        free(qs);
+        const char *hdrs[] = { "Accept: application/json" };
+        HttpResponse r;
+        int rc = http_request("GET", url, hdrs, 1, NULL, 0, 20, &r);
+        if (rc != 0 || r.status != 200) { http_response_free(&r); continue; }
+        Arena a; arena_init(&a);
+        JVal *root = json_parse(&a, r.data, r.len);
+        http_response_free(&r);
+        if (!root || root->type != J_ARR) { arena_free(&a); continue; }
+        for (int i = 0; i < jlen(root) && i < 6 && !show_id; i++) {
+            const JVal *item = jidx(root, (size_t)i);
+            const JVal *show = jobj_get(item, "show");
+            if (!show || show->type != J_OBJ) continue;
+            if (!tvmaze_is_anime(show)) continue;
+            long id = (long)jint(jobj_get(show, "id"), 0);
+            if (id <= 0) continue;
+            const char *prem = jstr(jobj_get(show, "premiered"), "");
+            int py = (strlen(prem) >= 4) ? atoi(prem) : 0;
+            if (m->season_year > 0 && py > 0 && hint == 0) {
+                int diff = py - m->season_year;
+                if (diff < 0) diff = -diff;
+                if (diff > 1) continue;
+            }
+            show_id = id;
+            snprintf(show_name, sizeof(show_name), "%s", jstr(jobj_get(show, "name"), ""));
+        }
+        arena_free(&a);
+    }
+    if (!show_id) { plog("tvm: aid=%d no show", m->id); return 0; }
+    char url[512];
+    snprintf(url, sizeof(url), "https://api.tvmaze.com/shows/%ld/episodes", show_id);
+    const char *hdrs[] = { "Accept: application/json" };
+    HttpResponse r;
+    int rc = http_request("GET", url, hdrs, 1, NULL, 0, 20, &r);
+    if (rc != 0 || r.status != 200) {
+        plog("tvm: aid=%d episodes fetch failed rc=%d status=%ld", m->id, rc, r.status);
+        http_response_free(&r);
+        return 0;
+    }
+    Arena a; arena_init(&a);
+    JVal *root = json_parse(&a, r.data, r.len);
+    http_response_free(&r);
+    if (!root || root->type != J_ARR) { arena_free(&a); return 0; }
+    int n = jlen(root);
+    int season_counts[64];
+    memset(season_counts, 0, sizeof(season_counts));
+    for (int i = 0; i < n; i++) {
+        const JVal *e = jidx(root, (size_t)i);
+        int sn = (int)jint(jobj_get(e, "season"), 0);
+        if (sn >= 0 && sn < 64) season_counts[sn]++;
+    }
+    int target_season = 0;
+    if (hint > 0 && hint < 64 && season_counts[hint] > 0) target_season = hint;
+    else {
+        int best_cnt = -1, best_diff = 1 << 30;
+        for (int sn = 0; sn < 64; sn++) {
+            if (!season_counts[sn]) continue;
+            int diff = season_counts[sn] - n_eps;
+            if (diff < 0) diff = -diff;
+            if (diff < best_diff || (diff == best_diff && season_counts[sn] > best_cnt)) {
+                best_diff = diff; best_cnt = season_counts[sn]; target_season = sn;
+            }
+        }
+    }
+    int applied = 0;
+    for (int i = 0; i < n; i++) {
+        const JVal *e = jidx(root, (size_t)i);
+        int sn = (int)jint(jobj_get(e, "season"), 0);
+        int num = (int)jint(jobj_get(e, "number"), 0);
+        if (sn != target_season || num <= 0 || num > max_num) continue;
+        EpsMeta *me = &meta[num];
+        const char *name = jstr(jobj_get(e, "name"), NULL);
+        if (name && *name && (!me->title || !*me->title)) {
+            me->title = str_dup(name); applied++;
+        }
+        const char *sum = jstr(jobj_get(e, "summary"), NULL);
+        if (sum && *sum && (!me->description || !*me->description)) {
+            char *cd = clean_desc_dup(sum);
+            if (cd && *cd) { me->description = cd; applied++; } else free(cd);
+        }
+        const JVal *img = jobj_get(e, "image");
+        const char *isrc = img ? jstr(jobj_get(img, "original"), NULL) : NULL;
+        if (!isrc) isrc = img ? jstr(jobj_get(img, "medium"), NULL) : NULL;
+        if (isrc && *isrc && (!me->image_url || !*me->image_url)) {
+            me->image_url = str_dup(isrc); applied++;
+        }
+        if (!me->air_date || !*me->air_date) {
+            const char *ad = jstr(jobj_get(e, "airdate"), NULL);
+            char *iso = cr_date_to_iso(ad);
+            if (iso && *iso) { me->air_date = iso; applied++; } else free(iso);
+        }
+        int mins = (int)jint(jobj_get(e, "runtime"), 0);
+        if (mins > 0 && me->duration_ms <= 0) { me->duration_ms = mins * 60000; applied++; }
+    }
+    plog("tvm: aid=%d show=%ld '%s' season=%d eps=%d applied=%d",
+         m->id, show_id, show_name, target_season, n, applied);
+    arena_free(&a);
+    return applied ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- merged metadata cache
+static int meta_load_cache(int aid, EpsMeta *meta, int max_num, int n_eps) {
+    char key[48];
+    snprintf(key, sizeof(key), "emeta:%d", aid);
+    char *raw = NULL; size_t rlen = 0;
+    if (!cache_get(key, &raw, &rlen)) return 0;
+    Arena a; arena_init(&a);
+    JVal *root = json_parse(&a, raw, rlen);
+    free(raw);
+    if (!root || root->type != J_OBJ) { arena_free(&a); return 0; }
+    int cc = (int)jint(jobj_get(root, "count"), -1);
+    int mm = (int)jint(jobj_get(root, "max"), -1);
+    if (cc != n_eps || mm != max_num) { arena_free(&a); return 0; }
+    const JVal *eps = jobj_get(root, "eps");
+    for (int k = 0; eps && eps->type == J_OBJ && k < eps->count; k++) {
+        const char *key = eps->keys ? eps->keys[k] : NULL;
+        if (!key) continue;
+        int num = atoi(key);
+        if (num <= 0 || num > max_num) continue;
+        const JVal *e = eps->items[k];
+        if (!e || e->type != J_OBJ) continue;
+        const char *t = jstr(jobj_get(e, "t"), NULL);
+        const char *d = jstr(jobj_get(e, "d"), NULL);
+        const char *im = jstr(jobj_get(e, "i"), NULL);
+        const char *ad = jstr(jobj_get(e, "a"), NULL);
+        if (t && *t) { free(meta[num].title); meta[num].title = str_dup(t); }
+        if (d && *d) { free(meta[num].description); meta[num].description = str_dup(d); }
+        if (im && *im) { free(meta[num].image_url); meta[num].image_url = str_dup(im); }
+        if (ad && *ad) { free(meta[num].air_date); meta[num].air_date = str_dup(ad); }
+        int ms = (int)jint(jobj_get(e, "ms"), 0);
+        if (ms > 0) meta[num].duration_ms = ms;
+    }
+    arena_free(&a);
+    return 1;
+}
+
+static void meta_store_cache(int aid, const EpsMeta *meta, int max_num, int n_eps) {
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"v\":1,\"count\":%d,\"max\":%d,\"eps\":{", n_eps, max_num);
+    int first = 1, any_title = 0;
+    for (int num = 1; num <= max_num; num++) {
+        const EpsMeta *me = &meta[num];
+        int has_t = me->title && *me->title;
+        int has_d = me->description && *me->description;
+        int has_i = me->image_url && *me->image_url;
+        int has_a = me->air_date && *me->air_date;
+        if (has_t) any_title = 1;
+        if (!has_t && !has_d && !has_i && !has_a && me->duration_ms <= 0) continue;
+        if (!first) sb_putc(&sb, ',');
+        first = 0;
+        sb_printf(&sb, "\"%d\":{", num);
+        int f2 = 1;
+        if (has_t) { sb_puts(&sb, "\"t\":"); sb_json_str(&sb, me->title); f2 = 0; }
+        if (has_d) { if (!f2) sb_putc(&sb, ','); sb_puts(&sb, "\"d\":"); sb_json_str(&sb, me->description); f2 = 0; }
+        if (has_i) { if (!f2) sb_putc(&sb, ','); sb_puts(&sb, "\"i\":"); sb_json_str(&sb, me->image_url); f2 = 0; }
+        if (has_a) { if (!f2) sb_putc(&sb, ','); sb_puts(&sb, "\"a\":"); sb_json_str(&sb, me->air_date); f2 = 0; }
+        if (me->duration_ms > 0) { if (!f2) sb_putc(&sb, ','); sb_printf(&sb, "\"ms\":%d", me->duration_ms); }
+        sb_putc(&sb, '}');
+    }
+    sb_puts(&sb, "}}");
+    char key[48];
+    snprintf(key, sizeof(key), "emeta:%d", aid);
+    int ttl = any_title ? 21600 : 1800;
+    if (sb.buf && sb.len) cache_put(key, sb.buf, sb.len, ttl);
+    sb_free(&sb);
+}
+
+static void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
+    if (!m || !eps || n <= 0) return;
+    int max_num = 0;
+    for (int i = 0; i < n; i++) if (eps[i].number > max_num) max_num = eps[i].number;
+    if (max_num <= 0) return;
+    EpsMeta *meta = (EpsMeta *)calloc((size_t)max_num + 1, sizeof(EpsMeta));
+    if (!meta) return;
+    for (int i = 0; i < n; i++) {
+        int num = eps[i].number;
+        if (num <= 0 || num > max_num) continue;
+        if (eps[i].title && *eps[i].title) meta[num].title = str_dup(eps[i].title);
+        if (eps[i].description && *eps[i].description) meta[num].description = str_dup(eps[i].description);
+        if (eps[i].image_url && *eps[i].image_url) meta[num].image_url = str_dup(eps[i].image_url);
+        if (eps[i].air_date && *eps[i].air_date) meta[num].air_date = str_dup(eps[i].air_date);
+        if (eps[i].duration_ms > 0) meta[num].duration_ms = eps[i].duration_ms;
+    }
+    int hit = meta_load_cache(m->id, meta, max_num, n);
+    if (!hit) {
+        int cr = cr_apply_meta(m, n, max_num, meta);
+        int complete = 1;
+        for (int i = 0; i < n; i++) {
+            int num = eps[i].number;
+            if (num <= 0 || num > max_num) continue;
+            EpsMeta *me = &meta[num];
+            if (!me->title || !me->description || !me->image_url || !me->air_date || me->duration_ms <= 0) { complete = 0; break; }
+        }
+        int az = 0;
+        if (!complete) {
+            az = anizip_apply_meta(m, max_num, meta);
+            complete = 1;
+            for (int i = 0; i < n; i++) {
+                int num = eps[i].number;
+                if (num <= 0 || num > max_num) continue;
+                EpsMeta *me = &meta[num];
+                if (!me->title || !me->description || !me->image_url || !me->air_date || me->duration_ms <= 0) { complete = 0; break; }
+            }
+        }
+        int need_tvm = 0;
+        if (!complete) {
+            for (int i = 0; i < n && !need_tvm; i++) {
+                int num = eps[i].number;
+                if (num <= 0 || num > max_num) continue;
+                if (!meta[num].title && !meta[num].alt_title) need_tvm = 1;
+                if (!meta[num].description) need_tvm = 1;
+            }
+        }
+        int tvm = need_tvm ? tvmaze_apply_meta(m, n, max_num, meta) : 0;
+        for (int num = 1; num <= max_num; num++) {
+            if ((!meta[num].title || !*meta[num].title) && meta[num].alt_title && *meta[num].alt_title) {
+                meta[num].title = meta[num].alt_title;
+                meta[num].alt_title = NULL;
+            }
+        }
+        meta_store_cache(m->id, meta, max_num, n);
+        plog("epmeta: aid=%d eps=%d max=%d cr=%d az=%d tvm=%d", m->id, n, max_num, cr, az, tvm);
+    }
+    for (int i = 0; i < n; i++) {
+        int num = eps[i].number;
+        if (num <= 0 || num > max_num) continue;
+        EpsMeta *me = &meta[num];
+        if (me->title && *me->title) { free(eps[i].title); eps[i].title = str_dup(me->title); }
+        if (me->description && *me->description) { free(eps[i].description); eps[i].description = str_dup(me->description); }
+        if (me->image_url && *me->image_url) { free(eps[i].image_url); eps[i].image_url = str_dup(me->image_url); }
+        if (me->air_date && *me->air_date) { free(eps[i].air_date); eps[i].air_date = str_dup(me->air_date); }
+        if (me->duration_ms > 0) eps[i].duration_ms = me->duration_ms;
+    }
+    meta_free_all(meta, max_num);
+}
+
+void provider_episode_free(ProviderEpisode *ep) {
+    if (!ep) return;
+    free(ep->show_slug); free(ep->ep_slug); free(ep->title);
+    free(ep->description); free(ep->image_url); free(ep->air_date);
+    memset(ep, 0, sizeof(*ep));
+}
+
+static void copy_provider_episode(ProviderEpisode *dst, const ProviderEpisode *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->show_slug = src->show_slug ? str_dup(src->show_slug) : NULL;
+    dst->number = src->number;
+    dst->ep_slug = src->ep_slug ? str_dup(src->ep_slug) : NULL;
+    dst->title = src->title ? str_dup(src->title) : NULL;
+    dst->description = src->description ? str_dup(src->description) : NULL;
+    dst->image_url = src->image_url ? str_dup(src->image_url) : NULL;
+    dst->air_date = src->air_date ? str_dup(src->air_date) : NULL;
+    dst->duration_ms = src->duration_ms;
+}
+
 // ---------------------------------------------------------------- provider episode flow
 static int parse_eid(const char *eid, int *aid, int *num, char *category, size_t cap) {
     if (!eid) return -1;
@@ -905,25 +1792,50 @@ int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char *
             rc = kaa_resolve_slug(m, &slug, NULL);
         }
     }
-    media_free(m);
-    if (rc != 0 || !slug) return -2;
+    if (rc != 0 || !slug) { media_free(m); if (slug) free(slug); return -2; }
     KaaEpisode *eps = NULL; int n = 0;
-    if (kaa_fetch_episodes(slug, aid, &eps, &n) != 0) { free(slug); return -3; }
-    if (n == 0) { kaa_episodes_free(eps, n); free(slug); return -4; }
+    if (kaa_fetch_episodes(slug, aid, &eps, &n) != 0) { free(slug); media_free(m); return -3; }
+    if (n == 0) { kaa_episodes_free(eps, n); free(slug); media_free(m); return -4; }
     ProviderEpisode *out = (ProviderEpisode *)calloc((size_t)n, sizeof(ProviderEpisode));
-    if (!out) { kaa_episodes_free(eps, n); free(slug); return -5; }
+    if (!out) { kaa_episodes_free(eps, n); free(slug); media_free(m); return -5; }
     for (int i = 0; i < n; i++) {
         char tmp[512];
         snprintf(tmp, sizeof(tmp), "ep-%d-%s", eps[i].number, eps[i].slug);
         out[i].show_slug = str_dup(slug);
         out[i].number = eps[i].number;
         out[i].ep_slug = str_dup(tmp);
-        out[i].title = str_dup(eps[i].title);
+        out[i].title = str_dup(eps[i].title ? eps[i].title : "");
+        out[i].description = eps[i].description ? str_dup(eps[i].description) : NULL;
+        out[i].image_url = eps[i].image_url ? str_dup(eps[i].image_url) : NULL;
+        out[i].air_date = eps[i].air_date ? str_dup(eps[i].air_date) : NULL;
         out[i].duration_ms = eps[i].duration_ms;
     }
+    // Merge episode titles/descriptions/thumbnails/air dates from metadata sources.
+    provider_enrich_episodes(m, out, n);
     kaa_episodes_free(eps, n);
+    media_free(m);
     if (out_show_slug) *out_show_slug = slug; else free(slug);
     *out_eps = out; *out_count = n;
+    return 0;
+}
+
+int provider_episode_get(int aid, int number, ProviderEpisode *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    ProviderEpisode *eps = NULL; int n = 0; char *slug = NULL;
+    int rc = provider_episodes(aid, &eps, &n, &slug);
+    free(slug);
+    if (rc != 0) return rc;
+    int idx = -1;
+    for (int i = 0; i < n; i++) if (eps[i].number == number) { idx = i; break; }
+    if (idx < 0) {
+        for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
+        free(eps);
+        return -6;
+    }
+    copy_provider_episode(out, &eps[idx]);
+    for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
+    free(eps);
     return 0;
 }
 
@@ -937,7 +1849,7 @@ int provider_play(int aid, int number, KrussInfo *out_info, ProviderEpisode *out
     int idx = -1;
     for (int i = 0; i < n; i++) if (eps[i].number == number) { idx = i; break; }
     if (idx < 0) {
-        for (int i = 0; i < n; i++) { free(eps[i].show_slug); free(eps[i].ep_slug); free(eps[i].title); }
+        for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
         free(eps); free(slug);
         return -6;
     }
@@ -949,7 +1861,7 @@ int provider_play(int aid, int number, KrussInfo *out_info, ProviderEpisode *out
     char *player_url = NULL, *server = NULL;
     rc = kaa_fetch_player_url(slug, number, short_slug, &player_url, &server);
     if (rc != 0) {
-        for (int i = 0; i < n; i++) { free(eps[i].show_slug); free(eps[i].ep_slug); free(eps[i].title); }
+        for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
         free(eps); free(slug);
         return -7;
     }
@@ -957,19 +1869,17 @@ int provider_play(int aid, int number, KrussInfo *out_info, ProviderEpisode *out
     rc = krussdomi_fetch_info(player_url, out_info);
     free(player_url);
     if (rc != 0) {
-        for (int i = 0; i < n; i++) { free(eps[i].show_slug); free(eps[i].ep_slug); free(eps[i].title); }
+        for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
         free(eps); free(slug);
         return -8;
     }
     if (out_ep) {
+        copy_provider_episode(out_ep, &eps[idx]);
+        if (out_ep->show_slug) free(out_ep->show_slug);
         out_ep->show_slug = str_dup(slug);
-        out_ep->number = eps[idx].number;
-        out_ep->ep_slug = str_dup(eps[idx].ep_slug);
-        out_ep->title = str_dup(eps[idx].title);
-        out_ep->duration_ms = eps[idx].duration_ms;
     }
     if (out_show_slug) *out_show_slug = slug; else free(slug);
-    for (int i = 0; i < n; i++) { free(eps[i].show_slug); free(eps[i].ep_slug); free(eps[i].title); }
+    for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
     free(eps);
     return 0;
 }

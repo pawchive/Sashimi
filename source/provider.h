@@ -44,6 +44,9 @@ typedef struct {
     int number;
     char *slug;        // short episode hash slug
     char *title;
+    char *description;
+    char *image_url;   // episode thumbnail (Crunchyroll/KAA/TVDB/TVMaze)
+    char *air_date;    // ISO-8601 UTC, e.g. 2026-10-05T00:00:00Z
     int duration_ms;
 } KaaEpisode;
 
@@ -103,6 +106,9 @@ typedef struct {
     int number;
     char *ep_slug;        // full slug ep-N-hash (for episode API URL)
     char *title;
+    char *description;
+    char *image_url;
+    char *air_date;
     int duration_ms;
 } ProviderEpisode;
 
@@ -112,5 +118,9 @@ int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char *
 int provider_play(int aid, int number, KrussInfo *out_info, ProviderEpisode *out_ep, char **out_show_slug);
 // Resolve manifest + subtitle URL directly from a show slug + episode number (used by HLS layer).
 int provider_play_by_eid(const char *eid, KrussInfo *out_info, char **out_show_slug, int *out_number);
+
+// Single-episode metadata lookup (cached via provider_episodes + merged metadata cache).
+int provider_episode_get(int aid, int number, ProviderEpisode *out);
+void provider_episode_free(ProviderEpisode *ep);
 
 #endif

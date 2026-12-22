@@ -86,10 +86,14 @@ static int parse_eid_parts(const char *eid, int *aid, int *number, char *provide
 
 static void free_provider_eps(ProviderEpisode *eps, int n) {
     if (!eps) return;
-    for (int i = 0; i < n; i++) {
-        free(eps[i].show_slug); free(eps[i].ep_slug); free(eps[i].title);
-    }
+    for (int i = 0; i < n; i++) provider_episode_free(&eps[i]);
     free(eps);
+}
+
+static void make_synth_ep(ProviderEpisode *ep, int number, const char *title) {
+    memset(ep, 0, sizeof(*ep));
+    ep->number = number > 0 ? number : 1;
+    if (title) ep->title = str_dup(title);
 }
 
 static void list_response_from_items(StrBuf *out, const char *items, size_t items_len, int total) {
@@ -225,8 +229,12 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
             MediaInfo *m = aid > 0 ? get_media(aid, 0) : NULL;
             if (!m) continue;
             if (count) sb_putc(&items, ',');
-            if (is_ep) wasabi_episode_item(&items, m, num, NULL, 0, prov, cat, slug);
-            else wasabi_series_object(&items, m);
+            if (is_ep) {
+                ProviderEpisode pe;
+                if (provider_episode_get(aid, num, &pe) != 0) make_synth_ep(&pe, num, NULL);
+                wasabi_episode_item(&items, m, &pe, prov, cat, slug);
+                provider_episode_free(&pe);
+            } else wasabi_series_object(&items, m);
             count++;
             media_free(m);
         }
@@ -269,14 +277,16 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
         if (rc == 0 && n > 0) {
             for (int i = 0; i < n && i < 300; i++) {
                 if (cnt) sb_putc(&items, ',');
-                wasabi_episode_object(&items, m, eps[i].number, eps[i].title, eps[i].duration_ms,
-                                      "kaa", "sub", eps[i].ep_slug ? "kaa" : "kaa");
+                wasabi_episode_object(&items, m, &eps[i], "kaa", "sub", "kaa");
                 cnt++;
             }
             free_provider_eps(eps, n);
         }
         if (cnt == 0) {
-            wasabi_episode_object(&items, m, 1, "Coming Soon", 0, "kaa", "sub", "kaa-1");
+            ProviderEpisode pe;
+            make_synth_ep(&pe, 1, "Coming Soon");
+            wasabi_episode_object(&items, m, &pe, "kaa", "sub", "kaa-1");
+            provider_episode_free(&pe);
             cnt = 1;
         }
         list_response_from_items(out, items.buf, items.len, cnt);
@@ -292,7 +302,10 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
         MediaInfo *m = get_media(aid, 0);
         if (!m) { wasabi_empty_list(out); return 0; }
         StrBuf item; sb_init(&item);
-        wasabi_episode_object(&item, m, num, NULL, 0, prov, cat, "kaa");
+        ProviderEpisode pe;
+        if (provider_episode_get(aid, num, &pe) != 0) make_synth_ep(&pe, num, NULL);
+        wasabi_episode_object(&item, m, &pe, prov, cat, "kaa");
+        provider_episode_free(&pe);
         list_response_from_items(out, item.buf, item.len, 1);
         sb_free(&item);
         media_free(m);
@@ -477,10 +490,15 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
             sb_printf(out, "\"playhead\":%d,\"fully_watched\":%s,\"never_watched\":%s,\"completion_status\":%s,\"panel\":",
                       playhead, fully ? "true" : "false", never_watched ? "true" : "false", fully ? "true" : "false");
             // Build episode panel (browse object shape) with a temp key swap.
+            const ProviderEpisode *tep = NULL;
+            for (int i = 0; i < n; i++) if (eps[i].number == target_num) { tep = &eps[i]; break; }
+            ProviderEpisode synth;
+            if (!tep) { make_synth_ep(&synth, target_num, NULL); tep = &synth; }
             StrBuf panel; sb_init(&panel);
-            wasabi_episode_object(&panel, m, target_num, NULL, 0, "kaa", "sub", "kaa");
+            wasabi_episode_object(&panel, m, tep, "kaa", "sub", "kaa");
             sb_append(out, panel.buf, panel.len);
             sb_free(&panel);
+            if (tep == &synth) provider_episode_free(&synth);
             sb_puts(out, ",\"media_type\":\"episode\",\"series_id\":"); sb_json_str(out, sid);
             sb_puts(out, ",\"season_id\":"); sb_json_str(out, seid);
             sb_puts(out, ",\"id\":"); sb_json_str(out, eid);
@@ -514,8 +532,12 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
             sb_puts(&items, ",\"parent_type\":\"series\",");
             sb_printf(&items, "\"playhead\":%d,\"fully_watched\":%s,\"panel\":",
                       r->playhead, r->fully_watched ? "true" : "false");
-            if (m) wasabi_episode_object(&items, m, num, NULL, 0, prov, cat, slug);
-            else sb_puts(&items, "{}");
+            if (m) {
+                ProviderEpisode pe;
+                if (provider_episode_get(aid, num, &pe) != 0) make_synth_ep(&pe, num, NULL);
+                wasabi_episode_object(&items, m, &pe, prov, cat, slug);
+                provider_episode_free(&pe);
+            } else sb_puts(&items, "{}");
             sb_putc(&items, '}');
             if (m) media_free(m);
             cnt++;
