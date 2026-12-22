@@ -3,6 +3,7 @@
 #include "cache.h"
 #include "json.h"
 #include "util.h"
+#include "sdaccess.h"
 #include "plog.h"
 
 #include <stdio.h>
@@ -12,6 +13,10 @@
 
 static const char *AL_BASE = "https://graphql.anilist.co";
 static const char *KRUSS_HLS = "https://hls.krussdomi.com/manifest";
+
+// Prewarm queue / unplayable set are defined at the end of this file; the
+// provider init path needs load_unplayable before it is defined there.
+static void load_unplayable(void);
 
 static const char *AL_LIST_FIELDS =
     "id title{romaji english native} coverImage{large extraLarge} bannerImage "
@@ -29,6 +34,7 @@ static const char *AL_FULL_FIELDS =
 void provider_init(void) {
     // curl is initialized lazily on the first request; the SD cache needs its dir.
     cache_init();
+    load_unplayable();
 }
 
 static int parse_cached_json(Arena *arena, const char *key, JVal **out_root) {
@@ -148,6 +154,9 @@ static int g_media_cache_next = 0;
 
 void media_cache_put(const MediaInfo *m) {
     if (!m || m->id <= 0) return;
+    // Shows that just entered the cache are the ones the client is currently
+    // looking at; queue them for background metadata prewarm (see provider_prewarm_step).
+    provider_prewarm_enqueue(m->id);
     // update existing
     for (int i = 0; i < MEDIA_CACHE_N; i++) {
         if (g_media_cache[i].used && g_media_cache[i].m && g_media_cache[i].m->id == m->id) {
@@ -643,6 +652,19 @@ static int kaa_fetch_episode_page_arena(const char *slug, int ep, Arena *a, JVal
     if (!root) return -1;
     *out = root;
     return 0;
+}
+
+// Number of KAA episode pages for a show, from page 1's "pages" list, without
+// crawling every page. Used to skip huge shows during idle prewarm.
+static int kaa_episode_pages(const char *slug) {
+    if (!slug || !*slug) return -1;
+    Arena a; arena_init(&a);
+    JVal *root = NULL;
+    if (kaa_fetch_episode_page_arena(slug, 1, &a, &root) != 0) { arena_free(&a); return -1; }
+    const JVal *pages = jobj_get(root, "pages");
+    int np = pages ? jlen(pages) : 0;
+    arena_free(&a);
+    return np;
 }
 
 int kaa_fetch_episodes(const char *slug, int aid_hint, KaaEpisode **out_eps, int *out_count) {
@@ -1671,7 +1693,7 @@ static void meta_store_cache(int aid, const EpsMeta *meta, int max_num, int n_ep
     sb_free(&sb);
 }
 
-static void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
+void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
     if (!m || !eps || n <= 0) return;
     int max_num = 0;
     for (int i = 0; i < n; i++) if (eps[i].number > max_num) max_num = eps[i].number;
@@ -1777,7 +1799,14 @@ static int parse_eid(const char *eid, int *aid, int *num, char *category, size_t
     return 0;
 }
 
-int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char **out_show_slug) {
+// Shared by provider_episodes and provider_prewarm_step. Resolves AniList media
+// -> KAA slug -> episode list and assembles ProviderEpisode[] from KAA data only
+// (no Crunchyroll/AniZip/TVMaze enrichment). On success *out_m (caller-owned,
+// full detail) is also set so the caller can enrich afterwards. On failure the
+// returned m/slug are freed and only rc is meaningful.
+static int provider_episodes_raw(int aid, MediaInfo **out_m, ProviderEpisode **out_eps,
+                                 int *out_count, char **out_show_slug) {
+    if (out_m) *out_m = NULL;
     if (out_show_slug) *out_show_slug = NULL;
     MediaInfo *m = anilist_fetch(aid, 0);
     if (!m) return -1;
@@ -1795,7 +1824,15 @@ int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char *
     if (rc != 0 || !slug) { media_free(m); if (slug) free(slug); return -2; }
     KaaEpisode *eps = NULL; int n = 0;
     if (kaa_fetch_episodes(slug, aid, &eps, &n) != 0) { free(slug); media_free(m); return -3; }
-    if (n == 0) { kaa_episodes_free(eps, n); free(slug); media_free(m); return -4; }
+    if (n == 0) {
+        // A KAA match with no episodes cannot be played; mark it so feeds stop
+        // offering it (e.g. 220211 "Three-Body..." rc=-4).
+        provider_mark_unplayable(aid);
+        kaa_episodes_free(eps, n);
+        free(slug);
+        media_free(m);
+        return -4;
+    }
     ProviderEpisode *out = (ProviderEpisode *)calloc((size_t)n, sizeof(ProviderEpisode));
     if (!out) { kaa_episodes_free(eps, n); free(slug); media_free(m); return -5; }
     for (int i = 0; i < n; i++) {
@@ -1810,12 +1847,25 @@ int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char *
         out[i].air_date = eps[i].air_date ? str_dup(eps[i].air_date) : NULL;
         out[i].duration_ms = eps[i].duration_ms;
     }
-    // Merge episode titles/descriptions/thumbnails/air dates from metadata sources.
-    provider_enrich_episodes(m, out, n);
     kaa_episodes_free(eps, n);
+    if (out_m) *out_m = m; else media_free(m);
+    if (out_show_slug) *out_show_slug = slug; else free(slug);
+    *out_eps = out;
+    *out_count = n;
+    return 0;
+}
+
+int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char **out_show_slug) {
+    MediaInfo *m = NULL;
+    ProviderEpisode *eps = NULL; int n = 0; char *slug = NULL;
+    int rc = provider_episodes_raw(aid, &m, &eps, &n, &slug);
+    if (rc != 0) return rc;
+    // Merge episode titles/descriptions/thumbnails/air dates from metadata sources.
+    provider_enrich_episodes(m, eps, n);
     media_free(m);
     if (out_show_slug) *out_show_slug = slug; else free(slug);
-    *out_eps = out; *out_count = n;
+    *out_eps = eps;
+    *out_count = n;
     return 0;
 }
 
@@ -1889,4 +1939,149 @@ int provider_play_by_eid(const char *eid, KrussInfo *out_info, char **out_show_s
     if (parse_eid(eid, &aid, &num, cat, sizeof(cat)) != 0) return -1;
     if (out_number) *out_number = num;
     return provider_play(aid, num, out_info, NULL, out_show_slug);
+}
+
+// ---------------------------------------------------------------- prewarm + unplayable set
+//
+// When the client loads home/browse/search, every show it is looking at flows
+// through media_cache_put(), which pushes the show id onto a ring (see
+// provider_prewarm_enqueue). On idle ticks the single-threaded server calls
+// provider_prewarm_step() to warm one show's metadata caches, so opening a show
+// later does not stall on cold upstream lookups. The work is split into two
+// one-show units (detail+episode list, then enrichment) and heavy shows are
+// skipped so a prewarm never freezes the accept loop for long.
+//
+// A KAA match with zero episodes is remembered as unplayable (persisted to SD)
+// so home/browse/search stop offering it (e.g. 220211).
+
+#define PREWARM_MAX_EPISODES 120   // skip AniList-known long shows
+#define PREWARM_MAX_PAGES 3        // skip unknown-episode shows that page widely
+#define PREWARM_QUEUE_N 256
+#define NOPLAY_PATH "/kaihen/crunchybridge-noplay.txt"
+
+static int g_pw_queue[PREWARM_QUEUE_N];
+static int g_pw_head = 0;
+static int g_pw_count = 0;
+static int g_pw_in_progress = 0;   // suppress re-enqueue while prewarming
+
+// In-flight prewarm state: phase 0 = none, phase 1 = episode list ready, enrich next.
+static struct {
+    int phase;
+    MediaInfo *m;
+    ProviderEpisode *eps;
+    int n;
+} g_pw;
+
+static int g_noplay[256];
+static int g_noplay_count = 0;
+
+static int emeta_cached(int aid) {
+    if (aid <= 0) return 0;
+    char key[48];
+    snprintf(key, sizeof(key), "emeta:%d", aid);
+    char *raw = NULL; size_t rlen = 0;
+    int hit = cache_get(key, &raw, &rlen);
+    free(raw);
+    return hit;
+}
+
+static void load_unplayable(void) {
+    char buf[4096];
+    int n = sd_read_text(NOPLAY_PATH, buf, sizeof(buf));
+    if (n <= 0) return;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line && g_noplay_count < 256;
+         line = strtok_r(NULL, "\n", &save)) {
+        int aid = atoi(line);
+        if (aid > 0) {
+            int dup = 0;
+            for (int i = 0; i < g_noplay_count; i++) if (g_noplay[i] == aid) { dup = 1; break; }
+            if (!dup) g_noplay[g_noplay_count++] = aid;
+        }
+    }
+    if (g_noplay_count) plog("provider: loaded %d unplayable ids", g_noplay_count);
+}
+
+void provider_mark_unplayable(int aid) {
+    if (aid <= 0) return;
+    for (int i = 0; i < g_noplay_count; i++) if (g_noplay[i] == aid) return;
+    if (g_noplay_count >= 256) return;
+    g_noplay[g_noplay_count++] = aid;
+    StrBuf sb; sb_init(&sb);
+    for (int i = 0; i < g_noplay_count; i++) sb_printf(&sb, "%d\n", g_noplay[i]);
+    sd_write_text(NOPLAY_PATH, sb.buf ? sb.buf : "", sb.len);
+    sb_free(&sb);
+    plog("provider: marked %d unplayable (no KAA episodes)", aid);
+}
+
+int provider_is_unplayable(int aid) {
+    if (aid <= 0) return 0;
+    for (int i = 0; i < g_noplay_count; i++) if (g_noplay[i] == aid) return 1;
+    return 0;
+}
+
+void provider_prewarm_enqueue(int aid) {
+    if (aid <= 0 || g_pw_in_progress) return;
+    for (int i = 0; i < g_pw_count; i++) {
+        if (g_pw_queue[(g_pw_head + i) % PREWARM_QUEUE_N] == aid) return;
+    }
+    if (g_pw_count >= PREWARM_QUEUE_N) return;
+    g_pw_queue[(g_pw_head + g_pw_count) % PREWARM_QUEUE_N] = aid;
+    g_pw_count++;
+}
+
+// Warm one unit of prewarm work. Returns 1 when it did something, 0 when there
+// is nothing left to do.
+int provider_prewarm_step(void) {
+    // Phase B: enrich the episode list gathered on the previous step.
+    if (g_pw.phase == 1) {
+        g_pw_in_progress = 1;
+        if (g_pw.m && g_pw.eps && g_pw.n > 0) {
+            provider_enrich_episodes(g_pw.m, g_pw.eps, g_pw.n);
+        }
+        for (int i = 0; i < g_pw.n; i++) provider_episode_free(&g_pw.eps[i]);
+        free(g_pw.eps);
+        media_free(g_pw.m);
+        memset(&g_pw, 0, sizeof(g_pw));
+        g_pw_in_progress = 0;
+        return 1;
+    }
+
+    // Phase A: pop the next eligible show and fetch its episode list.
+    g_pw_in_progress = 1;
+    while (g_pw_count > 0) {
+        int aid = g_pw_queue[g_pw_head];
+        g_pw_head = (g_pw_head + 1) % PREWARM_QUEUE_N;
+        g_pw_count--;
+        if (provider_is_unplayable(aid)) continue;
+        if (emeta_cached(aid)) continue;          // already enriched this session/reboot
+
+        // Cheap size checks before the expensive crawl.
+        MediaInfo *m = anilist_fetch(aid, 1);
+        if (!m) continue;
+        if (m->episodes > PREWARM_MAX_EPISODES) { media_free(m); continue; }
+        char *slug = NULL;
+        int rs = kaa_resolve_slug(m, &slug, NULL);
+        if (rs == 0 && slug && kaa_episode_pages(slug) > PREWARM_MAX_PAGES) {
+            // Huge ongoing show (e.g. One Piece): leave it for on-demand crawling.
+            free(slug); media_free(m); continue;
+        }
+        free(slug);
+        media_free(m);
+
+        // Fetch and assemble the episode list (providers_episodes_raw marks the
+        // show unplayable on a zero-episode KAA match). mf/eps are caller-owned.
+        MediaInfo *mf = NULL; ProviderEpisode *eps = NULL; int n = 0; char *ssl = NULL;
+        int rc = provider_episodes_raw(aid, &mf, &eps, &n, &ssl);
+        free(ssl);
+        if (rc != 0) continue;
+        g_pw.phase = 1;
+        g_pw.m = mf;
+        g_pw.eps = eps;
+        g_pw.n = n;
+        g_pw_in_progress = 0;
+        return 1;
+    }
+    g_pw_in_progress = 0;
+    return 0;
 }

@@ -27,6 +27,7 @@
 #include "util.h"
 #include "bridge.h"
 #include "wasabi.h"
+#include "provider.h"
 #include "plog.h"
 #include "sdaccess.h"
 #include "httpc.h"
@@ -712,13 +713,14 @@ static void handle_request(int fd, const char *peer_ip) {
     if (content_len > 0) {
         if (header_len + content_len > REQ_CAP - 1) content_len = REQ_CAP - 1 - header_len;
         if (len < header_len + content_len) {
-            // Headers arrived without the body. When the client writes the body
-            // as a second segment right after the headers, it can sit in Nagle
-            // until the headers are acknowledged; give it a short grace period,
-            // then answer with an interim 100 Continue (libcurl ignores an
-            // unsolicited 1xx) so our stack sends that acknowledgement now.
-            if (g_opt.nudge_100 && wait_fd_ready(fd, POLLIN, 30) != 0) {
-                static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            // Headers arrived without the body. The client (libcurl) writes some
+            // POST bodies as a second segment and holds it in Nagle until the
+            // headers are acknowledged. Give it a short grace period in case the
+            // body is already in flight, then answer with an interim 100 Continue
+            // so our stack sends that acknowledgement now (libcurl ignores an
+            // unsolicited 1xx). Verified: every late body was released this way.
+            static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            if (wait_fd_ready(fd, POLLIN, 8) != 0 && g_opt.nudge_100) {
                 if (send_all(fd, cont, sizeof(cont) - 1) == 0) nudged = 1;
             }
         }
@@ -1153,6 +1155,12 @@ int main(void) {
                             quiet_idle = true;
                             log_line("idle: no requests for %llums (app running title=%016llx) -> quiet idle",
                                      (unsigned long long)idle_ms, (unsigned long long)title);
+                        } else if (idle_ms >= 4000) {
+                            // Warm one show's metadata while the app sits idle, so
+                            // opening it later resolves from cache instead of
+                            // stalling on cold upstream lookups. Re-arms the upstream
+                            // idle-close timer because a prewarm makes requests.
+                            if (provider_prewarm_step()) upstream_closed = false;
                         }
                     } else if (st == 0) {
                         httpc_shutdown();

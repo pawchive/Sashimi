@@ -114,6 +114,9 @@ typedef struct {
 
 // Resolve AniList media -> KAA slug -> episode list (cached per aid for a few minutes).
 int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char **out_show_slug);
+// Merge Crunchyroll/AniZip/TVMaze metadata into a ProviderEpisode list (fills the
+// `emeta:<aid>` SD cache). Public so the idle prewarm can call it separately.
+void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n);
 // Resolve a single episode's krussdomi player URL + manifest/subtitles.
 int provider_play(int aid, int number, KrussInfo *out_info, ProviderEpisode *out_ep, char **out_show_slug);
 // Resolve manifest + subtitle URL directly from a show slug + episode number (used by HLS layer).
@@ -122,5 +125,16 @@ int provider_play_by_eid(const char *eid, KrussInfo *out_info, char **out_show_s
 // Single-episode metadata lookup (cached via provider_episodes + merged metadata cache).
 int provider_episode_get(int aid, int number, ProviderEpisode *out);
 void provider_episode_free(ProviderEpisode *ep);
+
+// ---------------------------------------------------------------- idle prewarm + playability
+// Queue a show to have its metadata caches warmed in idle time (called by the
+// media cache whenever the client is shown a new show).
+void provider_prewarm_enqueue(int aid);
+// Warm one unit of prewarm work; returns 1 if it did anything, 0 if the queue
+// is empty. Called from the server idle loop, one call per idle tick.
+int provider_prewarm_step(void);
+// Shows whose KAA match has zero episodes (cannot play) are remembered here.
+int provider_is_unplayable(int aid);
+void provider_mark_unplayable(int aid);
 
 #endif

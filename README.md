@@ -38,6 +38,7 @@ Logs: `sdmc:/kaihen/crunchybridge.log`
 | `/kaihen/crunchybridge-watchlist.tsv` | Watchlist |
 | `/kaihen/crunchybridge-playheads.tsv` | Resume positions |
 | `/kaihen/crunchybridge-opts.txt` | Optional kill switches (create it yourself), one token per line: `no-nodelay`, `no-single-send`, `no-100continue`, `xl-cards`, `sync-log` |
+| `/kaihen/crunchybridge-noplay.txt` | Shows with no playable episodes (kept off home/browse/search); delete to reset |
 
 Also answers `http://<console-ip>:8000/health` and `/debug/recent`.
 Also answers `http://<console-ip>:8000/health` and `/debug/recent`.
@@ -65,7 +66,7 @@ python3 tools/make_patch.py --bridge http://127.0.0.1:8000 --main main.bin --out
 
 - Streams/subs depend on upstream sources
 - No offline downloads
-- Single-request server — can hitch on slow CDNs
+- Single-request server — can hitch on slow CDNs. While the app idles, Sashimi warms the metadata of shows it is displaying so opening them is fast; very long-running shows are skipped and still crawl on demand.
 
 This project is not affiliated with Crunchyroll, AniList, or anyone else.
 

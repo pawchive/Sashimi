@@ -328,6 +328,8 @@ static void build_media_items(StrBuf *items, MediaInfo **medias, int count, int 
         if (!m) continue;
         if (m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0))
             continue;
+        if (provider_is_unplayable(m->id))
+            continue;
         if (!first) sb_putc(items, ',');
         first = 0;
         if (as_episode) wasabi_browse_object_episode(items, m, 1);
@@ -396,6 +398,7 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
                     if (!m) continue;
                     if (m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0)) continue;
                     if (only_movies && !(m->format && strcmp(m->format, "MOVIE") == 0)) continue;
+                    if (provider_is_unplayable(m->id)) continue;
                     if (!first) sb_putc(&arr, ',');
                     first = 0;
                     if (as_ep) wasabi_browse_object_episode(&arr, m, 1);
@@ -640,6 +643,7 @@ static int handle_home(const char *path, StrBuf *out) {
                 MediaInfo *m = items[i];
                 if (!m) continue;
                 if (m->status && strcmp(m->status, "NOT_YET_RELEASED") == 0) continue;
+                if (provider_is_unplayable(m->id)) continue;
                 hero = m; break;
             }
         }
@@ -663,6 +667,10 @@ static int handle_home(const char *path, StrBuf *out) {
             for (int i = 0; i < count; i++) {
                 MediaInfo *m = items[i];
                 if (m && m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0)) {
+                    media_free(m);
+                    continue;
+                }
+                if (m && provider_is_unplayable(m->id)) {
                     media_free(m);
                     continue;
                 }
