@@ -228,6 +228,9 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
             if (!is_ep) aid = parse_aid(tok);
             MediaInfo *m = aid > 0 ? get_media(aid, 0) : NULL;
             if (!m) continue;
+            // Omit shows with no playable episodes (no KAA videos) from card
+            // objects too, so home/browse/search never render a 502 card.
+            if (!is_ep && provider_is_unplayable(aid)) { media_free(m); continue; }
             if (count) sb_putc(&items, ',');
             if (is_ep) {
                 ProviderEpisode pe;

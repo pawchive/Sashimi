@@ -86,6 +86,10 @@ static u32 g_recent_next = 0;
 
 static char g_req[REQ_CAP];
 
+// Tick of the last HLS media request; used to pause idle prewarm during playback
+// so a prewarm fetch never delays a segment.
+static u64 g_last_hls_tick = 0;
+
 // ---------------------------------------------------------------- SD helpers
 static void sd_append_file(const char *path, const char *data, size_t len) {
     if (!g_sd_ok || !data || !len) return;
@@ -753,6 +757,8 @@ static void handle_request(int fd, const char *peer_ip) {
     if (query) { *query = '\0'; query++; }
     else query = path + strlen(path);
 
+    if (str_starts_with(path, "/hls/")) g_last_hls_tick = svcGetSystemTick();
+
     // Log truncated target.
     char logt[380];
     snprintf(logt, sizeof(logt), "%s", target);
@@ -1155,11 +1161,16 @@ int main(void) {
                             quiet_idle = true;
                             log_line("idle: no requests for %llums (app running title=%016llx) -> quiet idle",
                                      (unsigned long long)idle_ms, (unsigned long long)title);
-                        } else if (idle_ms >= 4000) {
-                            // Warm one show's metadata while the app sits idle, so
-                            // opening it later resolves from cache instead of
-                            // stalling on cold upstream lookups. Re-arms the upstream
-                            // idle-close timer because a prewarm makes requests.
+                        } else if (idle_ms >= 2000 &&
+                                   ticks_to_ms(svcGetSystemTick() - g_last_hls_tick) >= 20000) {
+                            // Warm one show's metadata while the app sits idle,
+                            // so opening it later resolves from cache instead of
+                            // stalling on cold upstream lookups. The app sends
+                            // keepalive requests every few seconds, which reset
+                            // the idle timer, so this must fire on the first
+                            // 3 s poll tick (idle_ms ~3 s), not at 4 s+. Paused
+                            // while playback is serving HLS segments. Re-arms the
+                            // upstream idle-close timer because a prewarm requests.
                             if (provider_prewarm_step()) upstream_closed = false;
                         }
                     } else if (st == 0) {

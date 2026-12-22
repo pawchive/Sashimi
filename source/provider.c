@@ -538,10 +538,12 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
 
     double best_score = 0.0;
     char best_slug[160] = "";
+    int searched_ok = 0;   // at least one fsearch query returned a usable result
     Arena a; arena_init(&a);
     for (int qi = 0; qi < nq; qi++) {
         JVal *root = NULL;
         if (kaa_search_raw(queries[qi], &a, &root) != 0) continue;
+        searched_ok = 1;
         const JVal *res = jobj_get(root, "result");
         for (int i = 0; res && i < jlen(res) && i < 40; i++) {
             const JVal *c = jidx(res, (size_t)i);
@@ -555,7 +557,12 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
         }
     }
     arena_free(&a);
-    if (best_score < 0.55 || !best_slug[0]) return -3;
+    if (best_score < 0.55 || !best_slug[0]) {
+        // -4: searches succeeded but nothing matched confidently -> the show is
+        //     likely absent from KAA (usable as a "cannot play" signal).
+        // -3: every fsearch call failed (network/backend) -> transient, retry later.
+        return searched_ok ? -4 : -3;
+    }
     slug_cache_put(m->id, best_slug);
     *out_slug = str_dup(best_slug);
     if (out_score) *out_score = best_score;
@@ -1821,6 +1828,14 @@ static int provider_episodes_raw(int aid, MediaInfo **out_m, ProviderEpisode **o
             rc = kaa_resolve_slug(m, &slug, NULL);
         }
     }
+    if (rc == -4) {
+        // KAA search succeeded but found no confident match -> this show has no
+        // (resolvable) KAA source; mark it so feeds stop offering it.
+        provider_mark_unplayable(aid);
+        media_free(m);
+        if (slug) free(slug);
+        return -2;
+    }
     if (rc != 0 || !slug) { media_free(m); if (slug) free(slug); return -2; }
     KaaEpisode *eps = NULL; int n = 0;
     if (kaa_fetch_episodes(slug, aid, &eps, &n) != 0) { free(slug); media_free(m); return -3; }
@@ -2011,7 +2026,7 @@ void provider_mark_unplayable(int aid) {
     for (int i = 0; i < g_noplay_count; i++) sb_printf(&sb, "%d\n", g_noplay[i]);
     sd_write_text(NOPLAY_PATH, sb.buf ? sb.buf : "", sb.len);
     sb_free(&sb);
-    plog("provider: marked %d unplayable (no KAA episodes)", aid);
+    plog("provider: marked %d unplayable", aid);
 }
 
 int provider_is_unplayable(int aid) {
