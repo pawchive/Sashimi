@@ -480,12 +480,36 @@ static int set_blocking(int fd) {
     return fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 }
 
+// Bounded wait on a client socket so a connection left half-open when the
+// console sleeps (or a suspended client that stops reading a large response)
+// can never wedge the single-threaded server forever.
+static int wait_fd_ready(int fd, short events, int timeout_ms) {
+    struct pollfd p;
+    p.fd = fd;
+    p.events = events;
+    p.revents = 0;
+    for (;;) {
+        int r = poll(&p, 1, timeout_ms);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        if (p.revents & (events | POLLERR | POLLHUP | POLLNVAL)) {
+            if (p.revents & events) return 0;
+            return -1;
+        }
+        return -1;
+    }
+}
+
 static int send_all(int fd, const char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
+        if (wait_fd_ready(fd, POLLOUT, 5000) != 0) return -1;
         ssize_t n = send(fd, data + sent, len - sent, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return -1;
         }
         if (n == 0) return -1;
@@ -550,16 +574,23 @@ static void handle_request(int fd, const char *peer_ip) {
     g_req[0] = '\0';
     char *hdr_end = NULL;
     while (len < REQ_CAP - 1) {
+        if (wait_fd_ready(fd, POLLIN, 5000) != 0) break;
         ssize_t n = recv(fd, g_req + len, REQ_CAP - 1 - len, 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            break;
+        }
         len += (size_t)n;
         g_req[len] = '\0';
         hdr_end = strstr(g_req, "\r\n\r\n");
         if (hdr_end) break;
     }
-    if (!hdr_end && len == 0) return;
+    if (!hdr_end) {
+        if (len > 0) log_line("http: incomplete request/timeout (%zu bytes)", len);
+        return;
+    }
 
-    size_t header_len = hdr_end ? (size_t)(hdr_end - g_req) + 4 : len;
+    size_t header_len = (size_t)(hdr_end - g_req) + 4;
     // Read body according to Content-Length (bounded by REQ_CAP).
     size_t content_len = 0;
     {
@@ -576,8 +607,12 @@ static void handle_request(int fd, const char *peer_ip) {
     if (content_len > 0) {
         if (header_len + content_len > REQ_CAP - 1) content_len = REQ_CAP - 1 - header_len;
         while (len < header_len + content_len) {
+            if (wait_fd_ready(fd, POLLIN, 5000) != 0) break;
             ssize_t n = recv(fd, g_req + len, header_len + content_len - len, 0);
-            if (n <= 0) break;
+            if (n <= 0) {
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                break;
+            }
             len += (size_t)n;
             g_req[len] = '\0';
         }
@@ -741,6 +776,44 @@ static bool net_init_server(void) {
     return true;
 }
 
+// Recreate the listening socket (and, if the BSD service itself was torn down
+// across console sleep/wake, the libnx socket driver). Called on listener poll
+// errors / POLLNVAL / bad accept fds.
+static void reopen_listener(const char *why) {
+    log_line("net: reopening listener (%s, errno=%d)", why, errno);
+    if (g_listen_fd >= 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+    }
+    g_listen_ok = false;
+    httpc_shutdown();
+    for (int attempt = 0; attempt < 6; attempt++) {
+        g_listen_ok = net_init_server();
+        if (g_listen_ok) {
+            log_line("net: listener restored on :%d", PLUGIN_PORT);
+            return;
+        }
+        if (attempt == 1) {
+            log_line("net: listener recreate failed; resetting socket stack");
+            socketExit();
+            SocketInitConfig cfg = *socketGetDefaultInitConfig();
+            cfg.num_bsd_sessions = 1;
+            Result rc = socketInitialize(&cfg);
+            log_line("net: socketInitialize -> 0x%x", (unsigned)rc);
+        }
+        svcSleepThread(500000000LL);
+    }
+    log_line("net: listener recreate failed after retries");
+}
+
+static int listener_alive(void) {
+    if (g_listen_fd < 0) return 0;
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof(sa);
+    if (getsockname(g_listen_fd, (struct sockaddr *)&sa, &sl) != 0) return 0;
+    return 1;
+}
+
 #define CRUNCHYROLL_TITLE_ID 0x0100C090153B4000ULL
 
 static bool g_pm_ready = false;
@@ -832,12 +905,23 @@ int main(void) {
     bool quiet_idle = false;
     bool app_logged = false;
 
-    while (g_listen_ok) {
+    while (1) {
+        if (!g_listen_ok) {
+            reopen_listener("listener down");
+            if (!g_listen_ok) continue;
+            quiet_idle = false;
+            upstream_closed = false;
+        }
         u64 now = svcGetSystemTick();
         u64 idle_ms = (now - last_activity) / ticks_per_ms;
         int timeout_ms;
         if (quiet_idle) {
-            timeout_ms = -1;       // passive listener only: zero periodic wakeups
+            // Short watchdog while awake (negligible power); the console
+            // suspends this process during sleep, so this does not wake the
+            // system from sleep. Needed because Horizon's bsd service silently
+            // drops the listening socket across a sleep/wake cycle and poll on
+            // the dead fd never returns an error.
+            timeout_ms = 2000;
         } else if (idle_ms >= 30000) {
             timeout_ms = 30000;
         } else {
@@ -848,13 +932,46 @@ int main(void) {
         pfd.fd = g_listen_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
+        time_t wall_before = time(NULL);
+        u64 tick_before = svcGetSystemTick();
         int pr = poll(&pfd, 1, timeout_ms);
+        u64 tick_after = svcGetSystemTick();
+        u64 loop_ms = (tick_after - tick_before) / ticks_per_ms;
+        time_t wall_after = time(NULL);
+        long wall_ms = (long)(wall_after - wall_before) * 1000L;
+        int slept = 0;
+        if (timeout_ms > 0) {
+            if (loop_ms > (u64)timeout_ms + 1500ULL) slept = 1;
+            if (wall_ms > (long)loop_ms + 1500L) slept = 1;
+        }
+        if (slept) {
+            log_line("net: sleep/wake detected (loop=%llums wall=%ldms) -> reopening listener",
+                     (unsigned long long)loop_ms, wall_ms);
+            reopen_listener("sleep/wake");
+            quiet_idle = false;
+            upstream_closed = false;
+            app_logged = false;
+            last_activity = svcGetSystemTick();
+            continue;
+        }
         if (pr < 0) {
             if (errno == EINTR) continue;
-            svcSleepThread(20000000LL);
+            log_line("net: listener poll failed errno=%d", errno);
+            reopen_listener("poll failed");
+            continue;
+        }
+        if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+            !(pfd.revents & POLLIN)) {
+            log_line("net: listener poll revents=%x", (unsigned)pfd.revents);
+            reopen_listener("poll revents");
             continue;
         }
         if (pr == 0) {
+            if (!listener_alive()) {
+                log_line("net: listener disappeared during idle -> reopening");
+                reopen_listener("listener missing");
+                continue;
+            }
             now = svcGetSystemTick();
             idle_ms = (now - last_activity) / ticks_per_ms;
             if (!upstream_closed && idle_ms >= 10000) {
@@ -902,7 +1019,10 @@ int main(void) {
         socklen_t plen = sizeof(peer);
         int fd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
         if (fd < 0) {
-            if (errno != EINTR) svcSleepThread(20000000LL);
+            int e = errno;
+            if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED) continue;
+            log_line("net: accept failed errno=%d", e);
+            reopen_listener("accept failed");
             continue;
         }
         // Any request wakes the server and starts a fresh activity window.
