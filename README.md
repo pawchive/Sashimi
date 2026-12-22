@@ -50,7 +50,7 @@ DEVKITPRO=/opt/devkitpro make
 
 ## Patch
 
-The included `.ips32` rewrites the app’s backend hosts to localhost and includes the startup account-mode bypass (formerly Cromchroll) for 90DNS/blocked Nintendo services. To regenerate:
+The included `.ips32` rewrites the app’s backend hosts to localhost and includes the Nintendo server bypass. To regenerate:
 
 ```bash
 python3 tools/nso2bin.py path/to/main.nso main.bin
@@ -65,4 +65,4 @@ python3 tools/make_patch.py --bridge http://127.0.0.1:8000 --main main.bin --out
 
 This project is not affiliated with Crunchyroll, AniList, or anyone else.
 
-Thanks to systemdev on gbatemp for Cromchroll, which bypasses the nintendo server checks
+Thanks to systemdev on gbatemp for Cromchroll, which bypasses the Nintendo server checks
