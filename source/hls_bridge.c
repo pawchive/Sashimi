@@ -263,6 +263,37 @@ static HlsVariant *variant_add(HlsSession *s, int kind, const char *url, const c
 }
 
 // ---------------------------------------------------------------- master playlist
+// The KAA/Krussdomi master usually carries both Japanese and English audio
+// renditions. The client ignores DEFAULT=YES and tends to pick the English
+// rendition when the console/app language is English, so select the one
+// matching the requested episode variant ourselves: sub -> Japanese, dub -> English.
+static int eid_wants_english_audio(const char *eid) {
+    const char *p = eid ? eid : "";
+    int dots = 0;
+    for (; *p; p++) {
+        if (*p == '.') {
+            dots++;
+            if (dots == 3) return strncmp(p + 1, "dub", 3) == 0 &&
+                                  (p[4] == '.' || p[4] == '\0');
+        }
+    }
+    return 0;
+}
+
+static int audio_line_matches_lang(const char *ln, int want_english) {
+    char lang[32] = "", name[96] = "";
+    hls_attr(ln, "LANGUAGE", lang, sizeof(lang));
+    hls_attr(ln, "NAME", name, sizeof(name));
+    if (want_english) {
+        return str_ieq(lang, "eng") || str_ieq(lang, "en") ||
+               str_ieq(lang, "english") || str_ieq(name, "english") ||
+               str_starts_with(lang, "en-");
+    }
+    return str_ieq(lang, "jpn") || str_ieq(lang, "ja") ||
+           str_ieq(lang, "japanese") || str_ieq(name, "japanese") ||
+           str_starts_with(lang, "ja-");
+}
+
 static int build_master(HlsSession *s) {
     time_t now = time(NULL);
     if (s->master_text && now - s->master_ts < 300) return 0;
@@ -315,12 +346,26 @@ static int build_master(HlsSession *s) {
     }
     int have_audio = 0;
     char audio_group_id[48] = "";
+    int want_english = eid_wants_english_audio(s->eid);
+    int chosen_audio = -1, first_audio = -1;
+    for (int i = 0; i < nlines; i++) {
+        const char *ln = lines[i].line;
+        if (!str_starts_with(ln, "#EXT-X-MEDIA:")) continue;
+        char typ[32] = "", uri[1024] = "";
+        hls_attr(ln, "TYPE", typ, sizeof(typ));
+        if (!str_ieq(typ, "AUDIO")) continue;
+        if (!hls_attr(ln, "URI", uri, sizeof(uri)) || !uri[0]) continue;
+        if (first_audio < 0) first_audio = i;
+        if (chosen_audio < 0 && audio_line_matches_lang(ln, want_english)) chosen_audio = i;
+    }
+    if (chosen_audio < 0) chosen_audio = first_audio;
     for (int i = 0; i < nlines; i++) {
         const char *ln = lines[i].line;
         if (str_starts_with(ln, "#EXT-X-MEDIA:")) {
             char typ[32] = "";
             hls_attr(ln, "TYPE", typ, sizeof(typ));
             if (str_ieq(typ, "AUDIO")) {
+                if (i != chosen_audio) continue; // keep only the selected language
                 char uri[1024] = "";
                 char grp[48] = "";
                 if (hls_attr(ln, "GROUP-ID", grp, sizeof(grp))) {
@@ -339,7 +384,11 @@ static int build_master(HlsSession *s) {
                             char local[512];
                             snprintf(local, sizeof(local), "%s/hls/%s/a/%s.m3u8",
                                      g_public_base, s->eid, v->token);
-                            char *newline = replace_uri_attr(ln, local);
+                            char aug[2048];
+                            snprintf(aug, sizeof(aug), "%s%s%s", ln,
+                                     strstr(ln, "DEFAULT=") ? "" : ",DEFAULT=YES",
+                                     strstr(ln, "AUTOSELECT=") ? "" : ",AUTOSELECT=YES");
+                            char *newline = replace_uri_attr(aug, local);
                             sb_puts(&out, newline);
                             sb_putc(&out, '\n');
                             free(newline);
