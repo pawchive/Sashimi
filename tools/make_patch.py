@@ -50,13 +50,26 @@ PATCH_SITES = [
 
 
 # Raw byte patches in addition to the URL/host rewrites.
+#
 # 0x00B35AC0 is the NSO offset (flat memory offset 0xB359C0 + 0x100 header).
 # This is the SwitchRuntimeSettings StartupAccountMode check from Cromchroll:
 #   cmp w0, #0  ->  cmp w0, #5
 # so the client skips the RequiredWithNetworkServiceAccountAvailable startup
 # gate when Nintendo's online services are blocked (e.g. 90DNS).
+#
+# 0x0474B170 / 0x0474C510 / 0x04750320 are FLinearColor constants in the WASABI
+# native UMG widget code (flat memory offsets + 0x100):
+#   0x474B070 = (0.90, 0.17, 0.01, 1)  focus/highlight orange  -> red
+#   0x474C410 = (0.863, 0.056, 0.017, 1) secondary orange      -> red
+#   0x4750220 = (0.80, 0.15, 0.01, 1)  dark orange            -> red
+# The card/highlight native widgets build their FButtonStyle brushes with these
+# values in code, so the LayeredFS ROMFS colour changes alone cannot recolor the
+# focus border / highlight sweep. Same hue->red mapping as the ROMFS theme.
 RAW_PATCHES = [
-    (0x00B35AC0, bytes.fromhex("1f140071")),
+    (0x00B35AC0, bytes.fromhex("1f140071"), "startup account gate bypass"),
+    (0x0474B170, bytes.fromhex("e371653f0762593cd4441f3c0000803f"), "focus orange -> red"),
+    (0x0474C510, bytes.fromhex("dbf75c3f9cfc963cd5ae893c0000803f"), "secondary orange -> red"),
+    (0x04750320, bytes.fromhex("04924c3fa6b6543cd4441f3c0000803f"), "dark orange -> red"),
 ]
 
 
@@ -116,9 +129,9 @@ def main():
         records.append(ips_record(off + NSO_HEADER_SIZE, payload))
         report.append((off, kind, original, replacement))
 
-    for off, payload in RAW_PATCHES:
+    for off, payload, desc in RAW_PATCHES:
         records.append(ips_record(off, payload))
-        report.append((off, "raw", payload.hex(), "startup account gate bypass"))
+        report.append((off, "raw", payload.hex(), desc))
 
     ips = b"IPS32" + b"".join(records) + b"EEOF"
 
