@@ -39,6 +39,9 @@ Logs: `sdmc:/kaihen/crunchybridge.log`
 | `/kaihen/crunchybridge-playheads.tsv` | Resume positions |
 
 Also answers `http://<console-ip>:8000/health` and `/debug/recent`.
+Also answers `http://<console-ip>:8000/health` and `/debug/recent`.
+
+When Crunchyroll is not the running app, Sashimi closes upstream connections, frees playback sessions, and stops periodic wakeups (it keeps only the localhost listener so the next launch connects immediately). After 10 seconds without requests it closes upstream connections, and after 30 seconds of quiet (for example with the app suspended on the HOME menu) it enters a no-wakeup idle state.
 
 ## Build
 

@@ -641,6 +641,85 @@ static int handle_play_route(const char *eid, StrBuf *out, char *ctype, size_t c
     return 0;
 }
 
+static void save_playhead_from_json_obj(const JVal *it) {
+    if (!it || it->type != J_OBJ) return;
+    const char *cid = jstr(jobj_get(it, "content_id"), NULL);
+    if (!cid || !*cid) return;
+    int ph = (int)jint(jobj_get(it, "playhead"), 0);
+    int fw = jbool(jobj_get(it, "fully_watched"), 0);
+    store_set_playhead(cid, ph, fw);
+    plog("store: set playhead %s=%d fw=%d (json)", cid, ph, fw);
+}
+
+static int try_parse_playheads_json(const char *body, size_t body_len) {
+    if (!body || !body_len) return 0;
+    Arena a; arena_init(&a);
+    JVal *root = json_parse(&a, body, body_len);
+    int parsed = 0;
+    if (root) {
+        if (root->type == J_ARR) {
+            for (int i = 0; i < root->count; i++) {
+                save_playhead_from_json_obj(jidx(root, (size_t)i));
+                parsed++;
+            }
+        } else if (root->type == J_OBJ) {
+            const JVal *data = jobj_get(root, "data");
+            if (data && data->type == J_ARR) {
+                for (int i = 0; i < data->count; i++) {
+                    save_playhead_from_json_obj(jidx(data, (size_t)i));
+                    parsed++;
+                }
+            } else if (jobj_get(root, "content_id")) {
+                save_playhead_from_json_obj(root);
+                parsed++;
+            }
+        }
+    }
+    arena_free(&a);
+    return parsed;
+}
+
+static int try_parse_playheads_form(const char *body) {
+    if (!body || !*body) return 0;
+    char *cid = form_value_dup(body, "content_id");
+    if (!cid) cid = form_value_dup(body, "id");
+    if (!cid || !*cid) { free(cid); return 0; }
+    char *ph = form_value_dup(body, "playhead");
+    char *fw = form_value_dup(body, "fully_watched");
+    int pv = ph ? atoi(ph) : 0;
+    int fv = fw ? atoi(fw) : 0;
+    store_set_playhead(cid, pv, fv);
+    plog("store: set playhead %s=%d fw=%d (form)", cid, pv, fv);
+    free(cid); free(ph); free(fw);
+    return 1;
+}
+
+static int try_parse_watchlist_json(const char *body, size_t body_len) {
+    if (!body || !body_len) return 0;
+    Arena a; arena_init(&a);
+    JVal *root = json_parse(&a, body, body_len);
+    int parsed = 0;
+    if (root && root->type == J_OBJ) {
+        const char *v = jstr(jobj_get(root, "content_id"), NULL);
+        if (!v) v = jstr(jobj_get(root, "series_id"), NULL);
+        if (!v) v = jstr(jobj_get(root, "id"), NULL);
+        if (v && *v) { store_watchlist_add(v); plog("store: watchlist add %s (json)", v); parsed = 1; }
+    }
+    arena_free(&a);
+    return parsed;
+}
+
+static int try_parse_watchlist_form(const char *body) {
+    if (!body || !*body) return 0;
+    char *v = form_value_dup(body, "content_id");
+    if (!v) v = form_value_dup(body, "series_id");
+    if (!v) v = form_value_dup(body, "id");
+    int ok = v && *v;
+    if (ok) { store_watchlist_add(v); plog("store: watchlist add %s (form)", v); }
+    free(v);
+    return ok ? 1 : 0;
+}
+
 static int handle_store_routes(const char *method, int ns, char segs[][300], const char *query,
                                const char *body, size_t body_len, StrBuf *out, int *status) {
     // /{account}/playheads[/batch]
@@ -658,36 +737,19 @@ static int handle_store_routes(const char *method, int ns, char segs[][300], con
             return 0;
         }
         if (strcmp(method, "POST") == 0) {
-            Arena a; arena_init(&a);
-            JVal *root = json_parse(&a, body ? body : "", body_len);
-            if (root) {
-                if (root->type == J_ARR) {
-                    for (int i = 0; i < root->count; i++) {
-                        const JVal *it = jidx(root, (size_t)i);
-                        const char *cid = jstr(jobj_get(it, "content_id"), NULL);
-                        if (cid) store_set_playhead(cid, (int)jint(jobj_get(it, "playhead"), 0), jbool(jobj_get(it, "fully_watched"), 0));
-                    }
-                } else if (root->type == J_OBJ) {
-                    const JVal *data = jobj_get(root, "data");
-                    if (data && data->type == J_ARR) {
-                        for (int i = 0; i < data->count; i++) {
-                            const JVal *it = jidx(data, (size_t)i);
-                            const char *cid = jstr(jobj_get(it, "content_id"), NULL);
-                            if (cid) store_set_playhead(cid, (int)jint(jobj_get(it, "playhead"), 0), jbool(jobj_get(it, "fully_watched"), 0));
-                        }
-                    } else {
-                        const char *cid = jstr(jobj_get(root, "content_id"), NULL);
-                        if (cid) store_set_playhead(cid, (int)jint(jobj_get(root, "playhead"), 0), jbool(jobj_get(root, "fully_watched"), 0));
-                    }
-                }
+            const char *parse_body = body ? body : "";
+            size_t parse_len = body_len ? body_len : strlen(parse_body);
+            if (!try_parse_playheads_json(parse_body, parse_len)) {
+                char *copy = str_dup_len(parse_body, parse_len);
+                if (copy) { try_parse_playheads_form(copy); free(copy); }
             }
-            arena_free(&a);
             sb_puts(out, "{}");
             return 0;
         }
     }
     if (ns >= 2 && strcmp(segs[1], "watch-history") == 0) {
         if (strcmp(method, "DELETE") == 0) { sb_puts(out, "{}"); return 0; }
+        if (ns >= 3 && strcmp(segs[2], "series") == 0) { sb_puts(out, "{}"); return 0; }
         // GET -> same as discover history (call helper by faking segs)
         char tmp[3][300]; snprintf(tmp[0], sizeof(tmp[0]), "discover"); snprintf(tmp[1], sizeof(tmp[1]), "history"); tmp[2][0] = 0;
         char (*arr)[300] = tmp;
@@ -703,15 +765,12 @@ static int handle_store_routes(const char *method, int ns, char segs[][300], con
         if (strcmp(method, "POST") == 0) {
             if (sid) store_watchlist_add(sid);
             else {
-                Arena a; arena_init(&a);
-                JVal *root = json_parse(&a, body ? body : "", body_len);
-                if (root) {
-                    const char *v = jstr(jobj_get(root, "content_id"), NULL);
-                    if (!v) v = jstr(jobj_get(root, "series_id"), NULL);
-                    if (!v) v = jstr(jobj_get(root, "id"), NULL);
-                    if (v) store_watchlist_add(v);
+                const char *parse_body = body ? body : "";
+                size_t parse_len = body_len ? body_len : strlen(parse_body);
+                if (!try_parse_watchlist_json(parse_body, parse_len)) {
+                    char *copy = str_dup_len(parse_body, parse_len);
+                    if (copy) { try_parse_watchlist_form(copy); free(copy); }
                 }
-                arena_free(&a);
             }
             sb_puts(out, "{}");
             return 0;
@@ -901,6 +960,13 @@ int bridge_handle(const char *method, const char *path, const char *query,
     // Session keep-alive: /token/{a}/{b}/... or /v1/token/{a}/{b}/...
     if ((ns >= 3 && strcmp(segs[0], "token") == 0) ||
         (ns >= 4 && strcmp(segs[0], "v1") == 0 && strcmp(segs[1], "token") == 0)) {
+        const char *tok_eid = (strcmp(segs[0], "v1") == 0) ? segs[2] : segs[1];
+        char *ph = query_get_dup(query, "playhead");
+        if (ph) {
+            int pv = atoi(ph);
+            if (pv > 0 && tok_eid && *tok_eid) store_set_playhead(tok_eid, pv, 0);
+            free(ph);
+        }
         wasabi_playback_session(out);
         return 0;
     }

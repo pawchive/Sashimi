@@ -375,6 +375,8 @@ void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, int number, const cha
     wjstr(sb, "promo_title", ""); sb_putc(sb, ',');
     wjstr(sb, "promo_description", ""); sb_putc(sb, ',');
     wjstr(sb, "linked_resource_key", lrk); sb_putc(sb, ',');
+    wjstr(sb, "type", "episode"); sb_putc(sb, ',');
+    wjkey(sb, "last_public"); append_date(sb, m); sb_putc(sb, ',');
     wjkey(sb, "episode_metadata");
     wasabi_episode_panel_metadata(sb, m, number, title, dms, provider, category, ep_slug);
     sb_putc(sb, '}');

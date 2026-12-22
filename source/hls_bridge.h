@@ -10,6 +10,7 @@ void hls_bridge_init(const char *public_base_url);
 
 // Get/create the playback session for an episode id (resolves KAA -> krussdomi).
 HlsSession *hls_get_session(const char *eid);
+void hls_bridge_free_all(void);
 int hls_session_has_sub(HlsSession *s);
 
 // Route a path under /hls/{eid}/. `rest` examples: "master.m3u8", "v/v0.m3u8",

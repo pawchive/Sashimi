@@ -17,6 +17,8 @@ typedef struct {
 } HttpResponse;
 
 void http_global_init(void);
+// Close the persistent easy handle and all pooled upstream connections.
+void httpc_shutdown(void);
 
 // headers: array of "Name: value" strings. body may be NULL.
 int http_request(const char *method, const char *url,

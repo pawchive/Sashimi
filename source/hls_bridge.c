@@ -85,6 +85,10 @@ static void session_free(HlsSession *s) {
     memset(s, 0, sizeof(*s));
 }
 
+void hls_bridge_free_all(void) {
+    for (int i = 0; i < MAX_SESSIONS; i++) session_free(&g_sessions[i]);
+}
+
 // ---------------------------------------------------------------- URL helpers
 static int parse_authority(const char *url, char *scheme, size_t scap, char *host, size_t hcap) {
     scheme[0] = host[0] = '\0';

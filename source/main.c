@@ -17,6 +17,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <poll.h>
 
 #include <switch.h>
 #include <kaihen/plugin.h>
@@ -26,6 +27,8 @@
 #include "bridge.h"
 #include "plog.h"
 #include "sdaccess.h"
+#include "httpc.h"
+#include "hls_bridge.h"
 
 u32 __nx_applet_type = AppletType_None;
 size_t __nx_heap_size = 0x2000000; // 32 MiB (HLS remux peaks on large segments)
@@ -82,10 +85,10 @@ static void sd_replace_file(const char *path, const char *data, size_t len) {
     if (!g_sd_ok || !data) return;
     fsFsDeleteFile(&g_sd, path);
     if (R_FAILED(fsFsCreateFile(&g_sd, path, 0, 0))) return;
-    FsFile f;
-    if (R_FAILED(fsFsOpenFile(&g_sd, path, FsOpenMode_Write, &f))) return;
-    fsFileWrite(&f, 0, data, len, FsWriteOption_Flush);
-    fsFileClose(&f);
+    // Use the same Read|Write|Append open mode as the append helper: opening with
+    // FsOpenMode_Write alone creates the file but fsFileWrite does not extend it
+    // (leaves 0-byte cache/state files on hardware).
+    sd_append_file(path, data, len);
 }
 
 static int sd_read_file(const char *path, char *out, size_t cap) {
@@ -738,6 +741,25 @@ static bool net_init_server(void) {
     return true;
 }
 
+#define CRUNCHYROLL_TITLE_ID 0x0100C090153B4000ULL
+
+static bool g_pm_ready = false;
+
+// 1 = Crunchyroll is the running application, 0 = no/other app, -1 = pm query failed.
+static int app_is_crunchyroll(u64 *out_pid, u64 *out_title) {
+    if (out_pid) *out_pid = 0;
+    if (out_title) *out_title = 0;
+    if (!g_pm_ready) return -1;
+    u64 pid = 0, title = 0;
+    Result rc = pmdmntGetApplicationProcessId(&pid);
+    if (R_FAILED(rc) || !pid) return 0;
+    rc = pmdmntGetProgramId(&title, pid);
+    if (R_FAILED(rc)) return -1;
+    if (out_pid) *out_pid = pid;
+    if (out_title) *out_title = title;
+    return title == CRUNCHYROLL_TITLE_ID ? 1 : 0;
+}
+
 int main(void) {
     Handle ready = INVALID_HANDLE;
     Result rc = pluginRuntimeInitialize(&ready);
@@ -799,21 +821,102 @@ int main(void) {
         return 0;
     }
 
+    Result pm_rc = pmdmntInitialize();
+    g_pm_ready = R_SUCCEEDED(pm_rc);
+    log_line("pmdmntInitialize -> 0x%x (app watch %s)", (unsigned)pm_rc,
+             g_pm_ready ? "on" : "off");
+
+    const u64 ticks_per_ms = 19200ULL;
+    u64 last_activity = svcGetSystemTick();
+    bool upstream_closed = false;
+    bool quiet_idle = false;
+    bool app_logged = false;
+
     while (g_listen_ok) {
-        struct sockaddr_in peer;
-        socklen_t plen = sizeof(peer);
-        int fd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
-        if (fd < 0) {
+        u64 now = svcGetSystemTick();
+        u64 idle_ms = (now - last_activity) / ticks_per_ms;
+        int timeout_ms;
+        if (quiet_idle) {
+            timeout_ms = -1;       // passive listener only: zero periodic wakeups
+        } else if (idle_ms >= 30000) {
+            timeout_ms = 30000;
+        } else {
+            timeout_ms = 3000;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = g_listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
             if (errno == EINTR) continue;
             svcSleepThread(20000000LL);
             continue;
         }
+        if (pr == 0) {
+            now = svcGetSystemTick();
+            idle_ms = (now - last_activity) / ticks_per_ms;
+            if (!upstream_closed && idle_ms >= 10000) {
+                httpc_shutdown();
+                upstream_closed = true;
+                log_line("idle: no requests for %llums, closed upstream connections",
+                         (unsigned long long)idle_ms);
+            }
+            if (!quiet_idle) {
+                if (g_pm_ready) {
+                    u64 pid = 0, title = 0;
+                    int st = app_is_crunchyroll(&pid, &title);
+                    if (st == 1) {
+                        if (!app_logged) {
+                            app_logged = true;
+                            log_line("idle: app running (pid=%llu title=%016llx)",
+                                     (unsigned long long)pid, (unsigned long long)title);
+                        }
+                        if (idle_ms >= 30000) {
+                            quiet_idle = true;
+                            log_line("idle: no requests for %llums (app running title=%016llx) -> quiet idle",
+                                     (unsigned long long)idle_ms, (unsigned long long)title);
+                        }
+                    } else if (st == 0) {
+                        httpc_shutdown();
+                        upstream_closed = true;
+                        hls_bridge_free_all();
+                        quiet_idle = true;
+                        log_line("idle: app not running (pid=%llu title=%016llx) -> deep idle",
+                                 (unsigned long long)pid, (unsigned long long)title);
+                    } else {
+                        g_pm_ready = false;
+                        log_line("idle: pm app query failed -> app watch off");
+                    }
+                } else if (idle_ms >= 30000) {
+                    quiet_idle = true;
+                    log_line("idle: no requests for %llums -> quiet idle",
+                             (unsigned long long)idle_ms);
+                }
+            }
+            continue;
+        }
+
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int fd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
+        if (fd < 0) {
+            if (errno != EINTR) svcSleepThread(20000000LL);
+            continue;
+        }
+        // Any request wakes the server and starts a fresh activity window.
+        quiet_idle = false;
+        upstream_closed = false;
+        app_logged = false;
+        last_activity = svcGetSystemTick();
         set_blocking(fd);
         char ip[32] = "?";
         char *ipstr = inet_ntoa(peer.sin_addr);
         if (ipstr) snprintf(ip, sizeof(ip), "%s", ipstr);
         handle_request(fd, ip);
         close(fd);
+        last_activity = svcGetSystemTick();
     }
     while (1) svcSleepThread(1000000000LL);
     return 0;

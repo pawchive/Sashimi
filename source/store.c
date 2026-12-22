@@ -92,9 +92,13 @@ int store_set_playhead(const char *content_id, int playhead, int fully_watched) 
     char now[32]; now_iso(now, sizeof(now));
     for (int i = 0; i < g_ph_count; i++) {
         if (strcmp(g_ph[i].content_id, content_id) == 0) {
-            g_ph[i].playhead = playhead;
-            g_ph[i].fully_watched = fully_watched ? 1 : 0;
-            snprintf(g_ph[i].last_modified, sizeof(g_ph[i].last_modified), "%s", now);
+            PlayheadRow row = g_ph[i];
+            row.playhead = playhead;
+            row.fully_watched = fully_watched ? 1 : 0;
+            snprintf(row.last_modified, sizeof(row.last_modified), "%s", now);
+            // Move the most recently updated episode to the front (history is newest-first).
+            for (int k = i; k > 0; k--) g_ph[k] = g_ph[k - 1];
+            g_ph[0] = row;
             save_ph();
             return 0;
         }

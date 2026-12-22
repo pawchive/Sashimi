@@ -18,6 +18,15 @@ typedef struct {
     int overflow;
 } WriteBuf;
 
+static CURL *g_curl = NULL;
+
+void httpc_shutdown(void) {
+    if (g_curl) {
+        curl_easy_cleanup(g_curl);
+        g_curl = NULL;
+    }
+}
+
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     WriteBuf *b = (WriteBuf *)userdata;
     size_t n = size * nmemb;
@@ -59,7 +68,6 @@ int http_request(const char *method, const char *url,
 
     // Reuse one easy handle sequentially so the connection cache / TLS sessions /
     // DNS cache persist between requests (the server is single-threaded).
-    static CURL *g_curl = NULL;
     if (!g_curl) g_curl = curl_easy_init();
     CURL *curl = g_curl;
     if (!curl) {
