@@ -633,9 +633,12 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
 }
 
 // ---------------------------------------------------------------- home feed
-static const char *SEC_IDS[3] = { "trending", "popular", "recent" };
-static const char *SEC_TITLES[3] = { "Trending Now", "Popular", "Newly Added" };
-static const char *SEC_ANALYTICS[3] = { "Home_Trending", "Home_Popular", "Home_Newly_Added" };
+// Home sections. "Newly Added" was removed: it surfaced shows KAA has not
+// indexed yet (unplayable) and is the origin of most first-open confusion.
+// Those shows remain reachable via Browse/Search.
+static const char *SEC_IDS[2] = { "trending", "popular" };
+static const char *SEC_TITLES[2] = { "Trending Now", "Popular" };
+static const char *SEC_ANALYTICS[2] = { "Home_Trending", "Home_Popular" };
 
 static int handle_home(const char *path, StrBuf *out) {
     if (strcmp(path, "/f/v1/home") == 0) {
@@ -650,7 +653,7 @@ static int handle_home(const char *path, StrBuf *out) {
                 hero = m; break;
             }
         }
-        wasabi_home_foxhound(out, hero, SEC_TITLES, SEC_IDS, SEC_ANALYTICS, 3);
+        wasabi_home_foxhound(out, hero, SEC_TITLES, SEC_IDS, SEC_ANALYTICS, 2);
         if (items) media_list_free(items, count);
         return 0;
     }
@@ -659,7 +662,7 @@ static int handle_home(const char *path, StrBuf *out) {
         cid = cid ? cid + 1 : "trending";
         const char *sort = "TRENDING_DESC"; const char *st = NULL; int per = 20;
         if (strcmp(cid, "popular") == 0) sort = "POPULARITY_DESC";
-        else if (strcmp(cid, "recent") == 0) { sort = "START_DATE_DESC"; st = "RELEASING"; }
+        else if (strcmp(cid, "recent") == 0 || strcmp(cid, "newly_added") == 0) { sb_puts(out, "{\"recommendations\":[]}"); return 0; }
         else if (strcmp(cid, "upcoming") == 0) { sb_puts(out, "{\"recommendations\":[]}"); return 0; }
         MediaInfo **items = NULL; int count = 0, total = 0;
         if (anilist_collection(sort, st, 1, per, &items, &count, &total) != 0) {
