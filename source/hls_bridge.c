@@ -33,6 +33,8 @@ typedef struct {
     size_t init_len;
     uint8_t *first_frag;   // remuxed segment 0 produced while building init
     size_t first_frag_len;
+    char mirrors[6][64];   // distinct upstream CDN hosts seen in the playlist
+    int nmirrors;
 } HlsVariant;
 
 struct HlsSession {
@@ -131,6 +133,42 @@ static char *resolve_url(const char *base, const char *ref) {
     return str_dup(out);
 }
 
+// URL mirror helpers: the KAA/Krussdomi CDN rotates segment requests across
+// several interchangeable st1.* hosts that serve identical paths. If one host
+// stalls, retrying the same path on the other hosts avoids multi-second freezes.
+static int url_host_is(const char *url, const char *host) {
+    char scheme[16], h[256];
+    if (!host || !*host) return 0;
+    if (parse_authority(url, scheme, sizeof(scheme), h, sizeof(h)) != 0) return 0;
+    return str_ieq(h, host);
+}
+
+static char *url_with_host(const char *url, const char *host) {
+    char scheme[16], oldh[256];
+    if (parse_authority(url, scheme, sizeof(scheme), oldh, sizeof(oldh)) != 0) return str_dup(url);
+    const char *p = strstr(url, "://");
+    if (!p) return str_dup(url);
+    const char *hp = p + 3;
+    const char *he = hp;
+    while (*he && *he != '/' && *he != '?' && *he != '#') he++;
+    StrBuf sb; sb_init(&sb);
+    sb_append(&sb, url, (size_t)(hp - url));
+    sb_puts(&sb, host);
+    sb_puts(&sb, he);
+    return sb.buf ? sb.buf : str_dup(url);
+}
+
+static void variant_add_mirror(HlsVariant *v, const char *url) {
+    char scheme[16], host[256];
+    if (!v || !url || v->nmirrors >= (int)(sizeof(v->mirrors) / sizeof(v->mirrors[0]))) return;
+    if (parse_authority(url, scheme, sizeof(scheme), host, sizeof(host)) != 0) return;
+    if (!host[0]) return;
+    for (int i = 0; i < v->nmirrors; i++)
+        if (str_ieq(v->mirrors[i], host)) return;
+    snprintf(v->mirrors[v->nmirrors], sizeof(v->mirrors[0]), "%s", host);
+    v->nmirrors++;
+}
+
 // ---------------------------------------------------------------- headers
 static const char *HLS_REF = "https://krussdomi.com/";
 static const char *HLS_ORIGIN = "https://krussdomi.com";
@@ -144,6 +182,37 @@ static int fetch_with_headers(const char *url, const char *referer, const char *
     if (origin && *origin) { snprintf(oh, sizeof(oh), "Origin: %s", origin); hdrs[n++] = oh; }
     hdrs[n++] = "Accept: */*";
     return http_request("GET", url, hdrs, n, NULL, 0, timeout, r);
+}
+
+// Fetch a segment with mirror-host failover and bounded per-attempt timeouts.
+// Audio segments are tiny, so a short timeout is safe; video gets a little more.
+static int fetch_variant_seg(HlsVariant *v, int idx, HttpResponse *r) {
+    if (!v || idx < 0 || idx >= v->nsegs) return -1;
+    const char *orig = v->seg_urls[idx];
+    long first_timeout = (v->kind == 1) ? 4 : 8;
+    int attempts = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int mi = -1; mi < v->nmirrors; mi++) {
+            if (pass == 0 && mi >= 0) continue;       // pass 0 tries only the playlist URL
+            if (pass == 1 && mi < 0) continue;        // pass 1 tries the alternate mirrors
+            const char *host = mi >= 0 ? v->mirrors[mi] : NULL;
+            if (host && url_host_is(orig, host)) continue;
+            char *url = host ? url_with_host(orig, host) : str_dup(orig);
+            if (!url || !*url) { free(url); continue; }
+            attempts++;
+            long tmo = (attempts >= 2) ? 12 : first_timeout;
+            int rc = fetch_with_headers(url, HLS_REF, HLS_ORIGIN, tmo, r);
+            if (rc == 0 && r->status == 200) {
+                if (attempts > 1) plog("hls: %s seg-%d mirror ok (%s, attempt=%d)", v->token, idx, host ? host : "primary", attempts);
+                free(url);
+                return 0;
+            }
+            plog("hls: %s seg-%d fetch failed attempt=%d rc=%d status=%ld url=%s", v->token, idx, attempts, rc, r->status, url);
+            http_response_free(r);
+            free(url);
+        }
+    }
+    return -1;
 }
 
 // ---------------------------------------------------------------- session
@@ -359,6 +428,32 @@ static int build_master(HlsSession *s) {
         if (chosen_audio < 0 && audio_line_matches_lang(ln, want_english)) chosen_audio = i;
     }
     if (chosen_audio < 0) chosen_audio = first_audio;
+
+    // Also expose only ONE video variant. KAA variants are not segment-aligned
+    // (the same segment index has different timestamps in 1080p/720p/360p), so
+    // adaptive switching makes video jump / speed up and drift out of sync with
+    // audio. Pick the highest-resolution variant (tie-break: bandwidth).
+    int chosen_video = -1;
+    long best_pixels = -1, best_bw = -1;
+    for (int i = 0; i < nlines; i++) {
+        const char *ln = lines[i].line;
+        if (!str_starts_with(ln, "#EXT-X-STREAM-INF:")) continue;
+        int j = i + 1;
+        while (j < nlines && (!lines[j].line[0] || lines[j].line[0] == '#')) j++;
+        if (j >= nlines) break;
+        char res[64] = "";
+        long bw = 0, pixels = 0;
+        hls_attr(ln, "BANDWIDTH", res, sizeof(res));
+        if (res[0]) bw = atol(res);
+        if (hls_attr(ln, "RESOLUTION", res, sizeof(res))) {
+            long w = 0, h = 0;
+            if (sscanf(res, "%ldx%ld", &w, &h) == 2 && w > 0 && h > 0) pixels = w * h;
+        }
+        if (pixels > best_pixels || (pixels == best_pixels && bw > best_bw)) {
+            best_pixels = pixels; best_bw = bw; chosen_video = i;
+        }
+        i = j;
+    }
     for (int i = 0; i < nlines; i++) {
         const char *ln = lines[i].line;
         if (str_starts_with(ln, "#EXT-X-MEDIA:")) {
@@ -406,6 +501,7 @@ static int build_master(HlsSession *s) {
             int j = i + 1;
             while (j < nlines && (!lines[j].line[0] || lines[j].line[0] == '#')) j++;
             if (j >= nlines) break;
+            if (i != chosen_video) { i = j; continue; }
             char *abs = resolve_url(s->master_url, lines[j].line);
             HlsVariant *v = variant_add(s, 0, abs, audio_group_id);
             free(abs);
@@ -495,6 +591,7 @@ static int parse_variant_playlist(HlsSession *s, HlsVariant *v) {
     for (int i = 0; i < v->nsegs; i++) free(v->seg_urls[i]);
     free(v->seg_urls); free(v->seg_durs);
     v->seg_urls = NULL; v->seg_durs = NULL; v->nsegs = 0; v->seg_cap = 0;
+    v->nmirrors = 0;
 
     double pending_dur = 0.0;
     double max_dur = 0.0;
@@ -519,6 +616,7 @@ static int parse_variant_playlist(HlsSession *s, HlsVariant *v) {
             }
             char *abs = resolve_url(v->url, line);
             v->seg_urls[v->nsegs] = abs;
+            variant_add_mirror(v, abs);
             if (pending_dur <= 0) pending_dur = 6.0;
             v->seg_durs[v->nsegs] = pending_dur;
             if (pending_dur > max_dur) max_dur = pending_dur;
@@ -557,10 +655,8 @@ static int ensure_init(HlsSession *s, HlsVariant *v) {
     if (v->init_ready) return 0;
     if (v->nsegs == 0 && parse_variant_playlist(s, v) != 0) return -1;
     HttpResponse r;
-    if (fetch_with_headers(v->seg_urls[0], HLS_REF, HLS_ORIGIN, 30, &r) != 0 || r.status != 200) {
-        plog("hls: seg0 fetch failed token=%s status=%ld rc=%d url=%s",
-             v->token, r.status, r.curl_code, v->seg_urls[0]);
-        http_response_free(&r);
+    if (fetch_variant_seg(v, 0, &r) != 0) {
+        plog("hls: seg0 fetch failed token=%s url=%s", v->token, v->seg_urls[0]);
         return -1;
     }
     int rc = ts_track_init_from_segment(&v->track, v->kind, (const uint8_t *)r.data, r.len);
@@ -604,10 +700,8 @@ static int remux_segment(HlsSession *s, HlsVariant *v, int index, StrBuf *out) {
         return 0;
     }
     HttpResponse r;
-    if (fetch_with_headers(v->seg_urls[index], HLS_REF, HLS_ORIGIN, 30, &r) != 0 || r.status != 200) {
-        plog("hls: seg fetch failed token=%s idx=%d status=%ld rc=%d url=%s",
-             v->token, index, r.status, r.curl_code, v->seg_urls[index]);
-        http_response_free(&r);
+    if (fetch_variant_seg(v, index, &r) != 0) {
+        plog("hls: seg fetch failed token=%s idx=%d url=%s", v->token, index, v->seg_urls[index]);
         return -1;
     }
     size_t on = 0;
