@@ -85,7 +85,7 @@ int anilist_recommendations(int id, MediaInfo ***out_items, int *out_count);
 void media_list_free(MediaInfo **items, int count);
 
 // ---------------------------------------------------------------- KAA (kaa.al)
-int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score, int *out_watchable);
+int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score);
 int kaa_fetch_show(const char *slug, KaaShow *out);
 void kaa_show_free(KaaShow *s);
 int kaa_fetch_episodes(const char *slug, int aid_hint, KaaEpisode **out_eps, int *out_count);
@@ -134,8 +134,7 @@ void provider_prewarm_enqueue(int aid);
 // is empty. Called from the server idle loop, one call per idle tick.
 int provider_prewarm_step(void);
 // Shows whose KAA match has zero episodes (cannot play) are remembered here.
-int provider_is_unplayable(int aid);          // full: classify if unknown (may hit KAA)
-int provider_is_unplayable_fast(int aid);     // cached only, no network
+int provider_is_unplayable(int aid);
 void provider_mark_unplayable(int aid);
 
 #endif

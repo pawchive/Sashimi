@@ -676,7 +676,7 @@ static int handle_home(const char *path, StrBuf *out) {
                     media_free(m);
                     continue;
                 }
-                if (m && provider_is_unplayable_fast(m->id)) {
+                if (m && provider_is_unplayable(m->id)) {
                     media_free(m);
                     continue;
                 }
@@ -877,7 +877,7 @@ static int p1_resolve(const char *query, StrBuf *out) {
     MediaInfo *m = anilist_fetch(aid, 1);
     if (!m) { snprintf(g_last_error, sizeof(g_last_error), "anilist_fetch(%d) failed", aid); return -1; }
     char *slug = NULL; double score = 0;
-    int rc = kaa_resolve_slug(m, &slug, &score, NULL);
+    int rc = kaa_resolve_slug(m, &slug, &score);
     sb_printf(out, "{\"aid\":%d,\"title_en\":", aid); sb_json_str(out, m->title_en ? m->title_en : "");
     sb_puts(out, ",\"title_romaji\":"); sb_json_str(out, m->title_romaji ? m->title_romaji : "");
     sb_printf(out, ",\"format\":\"%s\",\"episodes\":%d,\"season_year\":%d,\"kaa_rc\":%d,",
