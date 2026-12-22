@@ -15,8 +15,10 @@ static const char *AL_BASE = "https://graphql.anilist.co";
 static const char *KRUSS_HLS = "https://hls.krussdomi.com/manifest";
 
 // Prewarm queue / unplayable set are defined at the end of this file; the
-// provider init path needs load_unplayable before it is defined there.
+// provider init path needs load_unplayable before it is defined there, and
+// provider_mark_unplayable needs pver_mem_put.
 static void load_unplayable(void);
+static void pver_mem_put(int aid, int verdict);
 
 static const char *AL_LIST_FIELDS =
     "id title{romaji english native} coverImage{large extraLarge} bannerImage "
@@ -358,28 +360,37 @@ int anilist_recommendations(int id, MediaInfo ***out_items, int *out_count) {
 
 // ---------------------------------------------------------------- KAA caches
 #define SLUG_CACHE_N 128
-typedef struct { int used; int aid; char *slug; } SlugCache;
+typedef struct { int used; int aid; char *slug; int watchable; } SlugCache;
 static SlugCache g_slug_cache[SLUG_CACHE_N];
 static int g_slug_next = 0;
 
-static const char *slug_cache_get(int aid) {
-    for (int i = 0; i < SLUG_CACHE_N; i++)
-        if (g_slug_cache[i].used && g_slug_cache[i].aid == aid) return g_slug_cache[i].slug;
-    return NULL;
+// watchable: 1 = the match has a watchable first episode (watch_uri), 0 = not,
+// -1 = unknown. Persistent for the life of the process.
+static int slug_cache_get(int aid, const char **out_slug, int *out_watchable) {
+    for (int i = 0; i < SLUG_CACHE_N; i++) {
+        if (g_slug_cache[i].used && g_slug_cache[i].aid == aid) {
+            if (out_slug) *out_slug = g_slug_cache[i].slug;
+            if (out_watchable) *out_watchable = g_slug_cache[i].watchable;
+            return 1;
+        }
+    }
+    return 0;
 }
-static void slug_cache_put(int aid, const char *slug) {
+static void slug_cache_put(int aid, const char *slug, int watchable) {
     for (int i = 0; i < SLUG_CACHE_N; i++) {
         if (g_slug_cache[i].used && g_slug_cache[i].aid == aid) {
             if (!g_slug_cache[i].slug || strcmp(g_slug_cache[i].slug, slug) != 0) {
                 free(g_slug_cache[i].slug);
                 g_slug_cache[i].slug = str_dup(slug);
             }
+            g_slug_cache[i].watchable = watchable;
             return;
         }
     }
     int s = g_slug_next; g_slug_next = (g_slug_next + 1) % SLUG_CACHE_N;
     free(g_slug_cache[s].slug);
     g_slug_cache[s].used = 1; g_slug_cache[s].aid = aid; g_slug_cache[s].slug = str_dup(slug);
+    g_slug_cache[s].watchable = watchable;
 }
 
 #define EP_CACHE_N 12
@@ -527,10 +538,26 @@ static double score_kaa_candidate(const JVal *cand, const MediaInfo *m) {
     return s * type_mult;
 }
 
-int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
+// watchable helper: a fsearch candidate is watchable iff it links a real first
+// episode (watch_uri path). This is the cheap playability signal for feed
+// filtering (no episode-page crawl needed). episode_count can be 0 in metadata
+// while watch_uri is still set, so watch_uri is the authoritative signal.
+static int watchable_of(const JVal *c) {
+    const char *wu = jstr(jobj_get(c, "watch_uri"), NULL);
+    return (wu && *wu) ? 1 : 0;
+}
+
+int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score, int *out_watchable) {
     if (!m || !out_slug) return -1;
-    const char *cached = slug_cache_get(m->id);
-    if (cached) { *out_slug = str_dup(cached); if (out_score) *out_score = 1.0; return 0; }
+    if (out_watchable) *out_watchable = -1;
+    const char *cached = NULL;
+    int cached_watchable = -1;
+    if (slug_cache_get(m->id, &cached, &cached_watchable)) {
+        *out_slug = str_dup(cached);
+        if (out_score) *out_score = 1.0;
+        if (out_watchable) *out_watchable = cached_watchable;
+        return 0;
+    }
 
     char queries[3][128];
     int nq = build_kaa_queries(m, queries, 3);
@@ -538,6 +565,7 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
 
     double best_score = 0.0;
     char best_slug[160] = "";
+    int best_watchable = -1;
     int searched_ok = 0;   // at least one fsearch query returned a usable result
     Arena a; arena_init(&a);
     for (int qi = 0; qi < nq; qi++) {
@@ -553,6 +581,7 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
             if (sc > best_score) {
                 best_score = sc;
                 snprintf(best_slug, sizeof(best_slug), "%s", slug);
+                best_watchable = watchable_of(c);
             }
         }
     }
@@ -563,9 +592,10 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
         // -3: every fsearch call failed (network/backend) -> transient, retry later.
         return searched_ok ? -4 : -3;
     }
-    slug_cache_put(m->id, best_slug);
+    slug_cache_put(m->id, best_slug, best_watchable);
     *out_slug = str_dup(best_slug);
     if (out_score) *out_score = best_score;
+    if (out_watchable) *out_watchable = best_watchable;
     return 0;
 }
 
@@ -1818,14 +1848,14 @@ static int provider_episodes_raw(int aid, MediaInfo **out_m, ProviderEpisode **o
     MediaInfo *m = anilist_fetch(aid, 0);
     if (!m) return -1;
     char *slug = NULL;
-    int rc = kaa_resolve_slug(m, &slug, NULL);
+    int rc = kaa_resolve_slug(m, &slug, NULL, NULL);
     // If only a minimal fallback media entry exists, try full detail.
     if (rc != 0) {
         MediaInfo *mf = anilist_fetch(aid, 1);
         if (mf) {
             media_free(m);
             m = mf;
-            rc = kaa_resolve_slug(m, &slug, NULL);
+            rc = kaa_resolve_slug(m, &slug, NULL, NULL);
         }
     }
     if (rc == -4) {
@@ -2026,13 +2056,113 @@ void provider_mark_unplayable(int aid) {
     for (int i = 0; i < g_noplay_count; i++) sb_printf(&sb, "%d\n", g_noplay[i]);
     sd_write_text(NOPLAY_PATH, sb.buf ? sb.buf : "", sb.len);
     sb_free(&sb);
+    // Also persist the playability verdict so the 7-day playable cache can't
+    // contradict noplay.txt on a later load.
+    char key[48];
+    snprintf(key, sizeof(key), "pver:%d", aid);
+    cache_put(key, "0", 1, 7 * 86400);
+    pver_mem_put(aid, 0);
     plog("provider: marked %d unplayable", aid);
 }
 
+// ---------------------------------------------------------------- playability verdict
+// Cheap, cached classification used by feed filtering so unplayable shows never
+// render a card. Verdict sources (fastest first): in-memory noplay set, in-memory
+// verdict cache, 7-day SD verdict cache ("pver:<aid>"), then a single KAA fsearch
+// resolve whose matched candidate's watch_uri/episode_count decide it.
+
+#define PVER_N 512
+typedef struct { int aid; int verdict; } PverEntry;
+static PverEntry g_pver[PVER_N];
+static int g_pver_next = 0;   // ring (no count kept; stale entries are harmless)
+
+static void pver_mem_put(int aid, int verdict) {
+    for (int i = 0; i < PVER_N; i++)
+        if (g_pver[i].aid == aid) { g_pver[i].verdict = verdict; return; }
+    g_pver[g_pver_next].aid = aid;
+    g_pver[g_pver_next].verdict = verdict;
+    g_pver_next = (g_pver_next + 1) % PVER_N;
+}
+
+// Returns 1 and sets *verdict if found in the in-memory ring.
+static int pver_mem_get(int aid, int *verdict) {
+    for (int i = 0; i < PVER_N; i++)
+        if (g_pver[i].aid == aid) { *verdict = g_pver[i].verdict; return 1; }
+    return 0;
+}
+
+// If KAA is unreachable, classification fails open for a while instead of
+// hanging the feed on one timed-out fsearch per show.
+static time_t g_classify_fail_until = 0;
+
+// 1 with *verdict set if the playability is already known without any network
+// (in-memory noplay, in-memory verdict ring, or the 7-day SD verdict cache).
+static int playability_known(int aid, int *verdict) {
+    for (int i = 0; i < g_noplay_count; i++) if (g_noplay[i] == aid) { *verdict = 0; return 1; }
+    if (pver_mem_get(aid, verdict)) return 1;
+    char key[48];
+    snprintf(key, sizeof(key), "pver:%d", aid);
+    char *raw = NULL; size_t rlen = 0;
+    if (cache_get(key, &raw, &rlen) && raw && rlen >= 1) {
+        int v = (raw[0] == '1') ? 1 : 0;
+        free(raw);
+        pver_mem_put(aid, v);
+        *verdict = v;
+        return 1;
+    }
+    free(raw);
+    return 0;
+}
+
+// 1 = playable, 0 = unplayable, -1 = unknown (couldn't determine; show it).
+static int provider_classify_playable(int aid) {
+    if (aid <= 0) return -1;
+    int v = -1;
+    if (playability_known(aid, &v)) return v;
+    if (time(NULL) < g_classify_fail_until) return -1;
+
+    MediaInfo *m = anilist_fetch(aid, 0);
+    if (!m) { g_classify_fail_until = time(NULL) + 300; return -1; }
+    char *slug = NULL; int watchable = -1;
+    int rc = kaa_resolve_slug(m, &slug, NULL, &watchable);
+    media_free(m);
+    if (rc == 0 && slug) {
+        int verdict = (watchable == 1) ? 1 : 0;
+        free(slug);
+        pver_mem_put(aid, verdict);
+        char key[48];
+        snprintf(key, sizeof(key), "pver:%d", aid);
+        cache_put(key, verdict ? "1" : "0", 1, 7 * 86400);
+        if (!verdict) provider_mark_unplayable(aid);
+        return verdict;
+    }
+    free(slug);
+    if (rc == -4 || rc == -2) {
+        // Searched and found no confident KAA match -> cannot play.
+        pver_mem_put(aid, 0);
+        provider_mark_unplayable(aid);
+        return 0;
+    }
+    // rc == -3 (search backend failed) or -1: transient, fail open.
+    g_classify_fail_until = time(NULL) + 300;
+    return -1;
+}
+
+// Full check used at card-render points: if unknown, classify now (one cached
+// KAA fsearch) so a never-seen unplayable show still gets filtered.
 int provider_is_unplayable(int aid) {
     if (aid <= 0) return 0;
-    for (int i = 0; i < g_noplay_count; i++) if (g_noplay[i] == aid) return 1;
-    return 0;
+    return provider_classify_playable(aid) == 0 ? 1 : 0;
+}
+
+// Fast check used for the home collection recommendation *ID* lists: no network,
+// so the section skeleton loads immediately; the actual cards are filtered later
+// by the objects route via provider_is_unplayable.
+int provider_is_unplayable_fast(int aid) {
+    if (aid <= 0) return 0;
+    int v = -1;
+    if (!playability_known(aid, &v)) return 0;   // unknown -> show it for now
+    return v ? 0 : 1;
 }
 
 void provider_prewarm_enqueue(int aid) {
@@ -2076,7 +2206,7 @@ int provider_prewarm_step(void) {
         if (!m) continue;
         if (m->episodes > PREWARM_MAX_EPISODES) { media_free(m); continue; }
         char *slug = NULL;
-        int rs = kaa_resolve_slug(m, &slug, NULL);
+        int rs = kaa_resolve_slug(m, &slug, NULL, NULL);
         if (rs == 0 && slug && kaa_episode_pages(slug) > PREWARM_MAX_PAGES) {
             // Huge ongoing show (e.g. One Piece): leave it for on-demand crawling.
             free(slug); media_free(m); continue;
