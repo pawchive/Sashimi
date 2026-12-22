@@ -293,14 +293,14 @@ typedef struct {
     uint8_t *es; // only first ~256KB of elementary stream
     size_t len, cap;
     int64_t first_pts;
+    int64_t first_dts;
     int has_pts;
     int pes_count;
 } InitCollect;
 
 static void init_collect_cb(void *ud, const uint8_t *es, size_t len, int64_t pts, int64_t dts, int has_pts) {
-    (void)dts;
     InitCollect *c = (InitCollect *)ud;
-    if (!c->has_pts && has_pts) { c->first_pts = pts; c->has_pts = 1; }
+    if (!c->has_pts && has_pts) { c->first_pts = pts; c->first_dts = dts; c->has_pts = 1; }
     c->pes_count++;
     if (c->len >= 512 * 1024) return;
     size_t add = len;
@@ -372,7 +372,10 @@ int ts_track_init_from_segment(TsTrack *t, int want_kind, const uint8_t *ts, siz
     }
     InitCollect col; memset(&col, 0, sizeof(col));
     ts_walk_pes(ts, len, t->pid, init_collect_cb, &col);
-    if (col.has_pts) { t->origin_ticks = col.first_pts; t->origin_set = 1; }
+    // Anchor the timeline on decode time (DTS). With B-frames the first PTS is
+    // offset from DTS; using DTS keeps A/V aligned across separate audio/video
+    // playlists because both tracks are anchored at the same muxer base time.
+    if (col.has_pts) { t->origin_ticks = col.first_dts; t->origin_set = 1; }
     int ok = -1;
     if (t->kind == 0) {
         if (!col.es || !col.len) goto done;
@@ -591,6 +594,7 @@ typedef struct {
     size_t len, cap;
     uint32_t dur;
     uint32_t flags;
+    int64_t pts, dts;
 } Sample;
 
 typedef struct {
@@ -600,8 +604,8 @@ typedef struct {
     uint8_t *scratch; // ES buffer for audio
     size_t scratch_len, scratch_cap;
     int64_t first_pts;
+    int64_t first_dts;
     int has_pts;
-    int first_dts_diff; // pts-dts of first PES
 } SegCollect;
 
 static int sample_push(SegCollect *c, const uint8_t *d, size_t n, uint32_t dur, uint32_t flags) {
@@ -619,6 +623,8 @@ static int sample_push(SegCollect *c, const uint8_t *d, size_t n, uint32_t dur, 
     s->len = n;
     s->dur = dur;
     s->flags = flags;
+    s->pts = 0;
+    s->dts = 0;
     c->count++;
     return 1;
 }
@@ -675,12 +681,10 @@ static void video_pes_cb(void *ud, const uint8_t *es, size_t len, int64_t pts, i
     VideoCtx *vc = (VideoCtx *)ud;
     SegCollect *c = vc->c;
     if (!has_pts) return;
-    if (!c->has_pts) { c->first_pts = pts; c->has_pts = 1; c->first_dts_diff = (int)(pts - dts); }
+    if (!c->has_pts) { c->first_pts = pts; c->first_dts = dts; c->has_pts = 1; }
     uint8_t *avcc = NULL; size_t alen = 0; int idr = 0;
     annexb_to_avcc(es, len, &avcc, &alen, &idr);
     if (!avcc) return;
-    // Duration filled in later from PTS differences; store PTS temporarily in dur (low bits).
-    // We keep PTS in a parallel array via extra field trick: store in sample data? Use samples[i].dur as PTS until finalized.
     uint32_t flags = idr ? 0x02000000u : 0x01010000u;
     if (sample_push(c, avcc, alen, 0, flags)) {
         free(avcc);
@@ -688,17 +692,16 @@ static void video_pes_cb(void *ud, const uint8_t *es, size_t len, int64_t pts, i
         free(avcc);
         return;
     }
-    // Store PTS in sample's dur temporarily (PTS fits 33 bits > 32? 90000*86400 ~ 7.7e9 > 2^32; use relative to first_pts)
-    c->samples[c->count - 1].dur = (uint32_t)(pts - c->first_pts);
+    c->samples[c->count - 1].pts = pts;
+    c->samples[c->count - 1].dts = dts;
 }
 
 typedef struct { SegCollect *c; const TsTrack *t; } AudioCtx;
 
 static void audio_pes_cb(void *ud, const uint8_t *es, size_t len, int64_t pts, int64_t dts, int has_pts) {
-    (void)dts;
     AudioCtx *ac = (AudioCtx *)ud;
     SegCollect *c = ac->c;
-    if (!c->has_pts && has_pts) { c->first_pts = pts; c->has_pts = 1; }
+    if (!c->has_pts && has_pts) { c->first_pts = pts; c->first_dts = dts; c->has_pts = 1; }
     if (c->scratch_len + len > c->scratch_cap) {
         size_t cap = c->scratch_cap ? c->scratch_cap : 65536;
         while (cap < c->scratch_len + len) cap *= 2;
@@ -719,16 +722,21 @@ static uint8_t *ts_remux_segment_impl(TsTrack *t, const uint8_t *ts, size_t len,
         VideoCtx vc = { &c, t };
         ts_walk_pes(ts, len, t->pid, video_pes_cb, &vc);
         if (!c.count) { free_samples(&c); if (free_input) free((void *)ts); return NULL; }
-        // Compute durations from PTS deltas (stored relative to first_pts in dur).
-        uint32_t last_dur = 0;
+        // Compute decode-order sample durations from DTS deltas. PTS is not
+        // monotonic in decode order when B-frames are present; using PTS deltas
+        // here inflated segment durations and broke playback/A-V sync. The
+        // PTS-DTS difference is emitted as the trun composition time offset.
+        int64_t last_dur = 0;
         for (int i = 0; i < c.count; i++) {
-            uint32_t d = 0;
-            if (i + 1 < c.count) d = c.samples[i + 1].dur - c.samples[i].dur;
+            int64_t d = 0;
+            if (i + 1 < c.count) d = c.samples[i + 1].dts - c.samples[i].dts;
             else d = last_dur;
-            if (d == 0 || d > 90000 * 2) d = last_dur ? last_dur : 3754;
-            c.samples[i].dur = d;
-            last_dur = d;
+            if (d <= 0 || d > 90000 * 2) d = last_dur > 0 ? last_dur : 3754;
+            c.samples[i].dur = (uint32_t)d;
+            if (i + 1 < c.count) last_dur = d;
         }
+        // Uncomment for debugging segment timing:
+        // fprintf(stderr, "vid seg count=%d dur=%llu cts0=%lld\n", c.count, (unsigned long long)(c.samples[c.count-1].dts - c.first_dts + c.samples[c.count-1].dur), (long long)(c.samples[0].pts - c.samples[0].dts));
     } else {
         AudioCtx ac = { &c, t };
         ts_walk_pes(ts, len, t->pid, audio_pes_cb, &ac);
@@ -748,15 +756,25 @@ static uint8_t *ts_remux_segment_impl(TsTrack *t, const uint8_t *ts, size_t len,
         if (!c.count) { free_samples(&c); if (free_input) free((void *)ts); return NULL; }
     }
     if (free_input) free((void *)ts);
-    if (!c.has_pts) c.first_pts = t->origin_ticks;
+    if (!c.has_pts) { c.first_pts = t->origin_ticks; c.first_dts = t->origin_ticks; }
+
+    int has_cts = 0;
+    int neg_cts = 0;
+    if (t->kind == 0) {
+        for (int i = 0; i < c.count; i++) {
+            int64_t co = c.samples[i].pts - c.samples[i].dts;
+            if (co != 0) has_cts = 1;
+            if (co < 0) neg_cts = 1;
+        }
+    }
 
     uint64_t base = 0;
     if (t->kind == 0) {
-        int64_t diff = c.first_pts - t->origin_ticks;
+        int64_t diff = c.first_dts - t->origin_ticks;
         if (diff < 0) diff = 0;
         base = (uint64_t)diff;
     } else {
-        double diff = (double)(c.first_pts - t->origin_ticks) * (double)t->timescale / 90000.0;
+        double diff = (double)(c.first_dts - t->origin_ticks) * (double)t->timescale / 90000.0;
         if (diff < 0) diff = 0;
         base = (uint64_t)(diff + 0.5);
     }
@@ -777,7 +795,9 @@ static uint8_t *ts_remux_segment_impl(TsTrack *t, const uint8_t *ts, size_t len,
     put64(&b, base);
     box_close(&b, tfdt);
 
-    size_t trun = fullbox_open(&b, "trun", 0, 0x000001 | 0x000100 | 0x000200 | 0x000400);
+    uint32_t trun_flags = 0x000001 | 0x000100 | 0x000200 | 0x000400 |
+                          (has_cts ? 0x000800 : 0);
+    size_t trun = fullbox_open(&b, "trun", neg_cts ? 1 : 0, trun_flags);
     put32(&b, (uint32_t)c.count);
     size_t off_pos = b.len;
     put32(&b, 0); // data_offset placeholder
@@ -785,6 +805,7 @@ static uint8_t *ts_remux_segment_impl(TsTrack *t, const uint8_t *ts, size_t len,
         put32(&b, c.samples[i].dur);
         put32(&b, (uint32_t)c.samples[i].len);
         put32(&b, c.samples[i].flags);
+        if (has_cts) put32(&b, (uint32_t)(int32_t)(c.samples[i].pts - c.samples[i].dts));
     }
     box_close(&b, trun);
     box_close(&b, traf);
