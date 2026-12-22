@@ -2,7 +2,7 @@
 
 Sashimi for your WASABI.
 
-On-device backend for Crunchyroll for the Switch 2.
+On-device backend for Crunchyroll on the Switch 2.
 
 - Metadata from AniList
 - Streams from Kickassanime (kaa.al) via Krussdomi
@@ -12,10 +12,7 @@ On-device backend for Crunchyroll for the Switch 2.
 ## Requirements
 
 - Switch 2 with kaiHEN
-- Crunchyroll v1.10.0
-
-Patch only works with that exact build. The included patch also contains the startup
-account-mode bypass from Cromchroll, so a separate Cromchroll patch is not needed.
+- Crunchyroll v1.10.0 (Patch currently only works with this exact version)
 
 ## Install
 
@@ -67,3 +64,5 @@ python3 tools/make_patch.py --bridge http://127.0.0.1:8000 --main main.bin --out
 - Single-request server — can hitch on slow CDNs
 
 This project is not affiliated with Crunchyroll, AniList, or anyone else.
+
+Thanks to systemdev on gbatemp for Cromchroll, which bypasses the nintendo server checks
