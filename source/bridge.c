@@ -430,80 +430,118 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
     }
     if (strcmp(segs[1], "up_next") == 0) {
         const char *account = segs[2];
-        int series_form = is_digits(account) || (strchr(account, '.') != NULL);
-        int aid = series_form ? parse_aid(account) : -1;
+        int episode_form = 0, series_form = 0, account_wide = 0;
+        int aid = -1, req_num = 0;
+        int a2, num2; char prov2[32], cat2[16], slug2[160];
+        if (parse_eid_parts(account, &a2, &num2, prov2, sizeof(prov2), cat2, sizeof(cat2), slug2, sizeof(slug2)) == 0) {
+            episode_form = 1; aid = a2; req_num = num2;
+        } else if (is_digits(account)) {
+            series_form = 1; aid = atoi(account);
+        } else if (strchr(account, '.') != NULL) {
+            series_form = 1; aid = parse_aid(account);
+        } else {
+            account_wide = 1;
+        }
         MediaInfo *m = NULL; ProviderEpisode *eps = NULL; int n = 0; char *show = NULL;
         int target_num = 0, playhead = 0, never_watched = 1, fully = 0;
         int provider_ok = 0;
-        if (aid > 0) {
-            m = get_media(aid, 0);
-            if (m && provider_episodes(aid, &eps, &n, &show) == 0 && n > 0) provider_ok = 1;
-        } else {
+        if (account_wide) {
             // account-wide: first playhead row
             if (store_playhead_count() > 0) {
                 const PlayheadRow *r = store_playhead_at(0);
-                int a2, num2; char prov[32], cat[16], slug[160];
-                if (r && parse_eid_parts(r->content_id, &a2, &num2, prov, sizeof(prov), cat, sizeof(cat), slug, sizeof(slug)) == 0) {
+                if (r && parse_eid_parts(r->content_id, &a2, &num2, prov2, sizeof(prov2), cat2, sizeof(cat2), slug2, sizeof(slug2)) == 0) {
                     aid = a2;
-                    m = get_media(aid, 0);
-                    if (m && provider_episodes(aid, &eps, &n, &show) == 0 && n > 0) {
-                        provider_ok = 1; target_num = num2; playhead = r->playhead; fully = r->fully_watched; never_watched = 0;
-                    }
+                    target_num = num2; playhead = r->playhead; fully = r->fully_watched; never_watched = 0;
                 }
             }
         }
+        if (aid > 0) {
+            m = get_media(aid, 0);
+            if (m && provider_episodes(aid, &eps, &n, &show) == 0 && n > 0) provider_ok = 1;
+        }
         free(show);
         if (aid > 0 && m && provider_ok) {
-            const PlayheadRow *row = NULL;
-            for (int i = 0; i < store_playhead_count(); i++) {
-                const PlayheadRow *r = store_playhead_at(i);
-                int a2, num2; char prov[32], cat[16], slug[160];
-                if (r && parse_eid_parts(r->content_id, &a2, &num2, prov, sizeof(prov), cat, sizeof(cat), slug, sizeof(slug)) == 0 && a2 == aid) {
-                    row = r; break;
+            if (episode_form) {
+                // /discover/up_next/{episode_id} is the "what plays after this episode"
+                // lookup (Up Next overlay / auto-play). Always advance to the next
+                // episode; returning the current one made the player loop it.
+                int idx = -1;
+                for (int i = 0; i < n; i++) if (eps[i].number == req_num) { idx = i; break; }
+                if (idx >= 0 && idx + 1 < n) {
+                    target_num = eps[idx + 1].number;
+                } else if (idx < 0) {
+                    target_num = eps[0].number;
+                } else {
+                    target_num = 0; // last episode: nothing up next
                 }
-            }
-            if (row && !(!series_form && target_num)) {
-                int a2, watched_num; char prov[32], cat[16], slug[160];
-                if (parse_eid_parts(row->content_id, &a2, &watched_num, prov, sizeof(prov), cat, sizeof(cat), slug, sizeof(slug)) == 0) {
-                    int idx = -1;
-                    for (int i = 0; i < n; i++) if (eps[i].number == watched_num) { idx = i; break; }
-                    playhead = row->playhead; fully = row->fully_watched;
-                    if (idx >= 0 && !row->fully_watched && row->playhead > 0) {
-                        target_num = watched_num; never_watched = 0;
-                    } else {
-                        int next_idx = (idx >= 0) ? idx + 1 : 0;
-                        if (next_idx < n) { target_num = eps[next_idx].number; never_watched = 1; fully = 0; playhead = 0; }
-                        else if (idx >= 0 && row->fully_watched) { target_num = watched_num; never_watched = 0; fully = 1; }
-                        else { target_num = eps[0].number; never_watched = 1; }
+                playhead = 0; fully = 0; never_watched = 1;
+            } else if (series_form) {
+                // /discover/up_next/{series_id}: resume the in-progress episode, or
+                // advance if that episode has finished. The client posts playhead=N
+                // with fully_watched=false even at the end, so treat playhead near the
+                // episode duration as finished.
+                const PlayheadRow *row = NULL;
+                for (int i = 0; i < store_playhead_count(); i++) {
+                    const PlayheadRow *r = store_playhead_at(i);
+                    int ra, rn; char rp[32], rc[16], rs[160];
+                    if (r && parse_eid_parts(r->content_id, &ra, &rn, rp, sizeof(rp), rc, sizeof(rc), rs, sizeof(rs)) == 0 && ra == aid) {
+                        row = r; break;
                     }
                 }
+                if (row) {
+                    int ra, watched_num; char rp[32], rc[16], rs[160];
+                    if (parse_eid_parts(row->content_id, &ra, &watched_num, rp, sizeof(rp), rc, sizeof(rc), rs, sizeof(rs)) == 0) {
+                        int idx = -1;
+                        for (int i = 0; i < n; i++) if (eps[i].number == watched_num) { idx = i; break; }
+                        playhead = row->playhead; fully = row->fully_watched;
+                        int completed = fully;
+                        if (!completed && idx >= 0 && playhead > 0 && eps[idx].duration_ms > 0 &&
+                            (int64_t)playhead * 1000 >= (int64_t)eps[idx].duration_ms * 98 / 100)
+                            completed = 1;
+                        if (idx >= 0 && !completed && playhead > 0) {
+                            target_num = watched_num; never_watched = 0;
+                        } else {
+                            int next_idx = (idx >= 0) ? idx + 1 : 0;
+                            if (next_idx < n) {
+                                target_num = eps[next_idx].number;
+                                never_watched = 1; fully = 0; playhead = 0;
+                            } else {
+                                target_num = 0; // finished last episode
+                            }
+                        }
+                    }
+                } else {
+                    target_num = eps[0].number; never_watched = 1; fully = 0; playhead = 0;
+                }
+            } else if (!account_wide) {
+                target_num = eps[0].number; never_watched = 1; fully = 0; playhead = 0;
             }
-            if (!target_num) {
-                target_num = eps[0].number; never_watched = (row == NULL); fully = 0; playhead = 0;
+            if (target_num > 0) {
+                char eid[256];
+                snprintf(eid, sizeof(eid), "%d.%d.kaa.sub.kaa", aid, target_num);
+                char sid[32], seid[40];
+                snprintf(sid, sizeof(sid), "%d", aid);
+                snprintf(seid, sizeof(seid), "%d.1", aid);
+                sb_puts(out, "{\"total\":1,\"data\":[{");
+                sb_printf(out, "\"playhead\":%d,\"fully_watched\":%s,\"never_watched\":%s,\"completion_status\":%s,\"panel\":",
+                          playhead, fully ? "true" : "false", never_watched ? "true" : "false", fully ? "true" : "false");
+                const ProviderEpisode *tep = NULL;
+                for (int i = 0; i < n; i++) if (eps[i].number == target_num) { tep = &eps[i]; break; }
+                ProviderEpisode synth;
+                if (!tep) { make_synth_ep(&synth, target_num, NULL); tep = &synth; }
+                StrBuf panel; sb_init(&panel);
+                wasabi_episode_object(&panel, m, tep, "kaa", "sub", "kaa");
+                sb_append(out, panel.buf, panel.len);
+                sb_free(&panel);
+                if (tep == &synth) provider_episode_free(&synth);
+                sb_puts(out, ",\"media_type\":\"episode\",\"series_id\":"); sb_json_str(out, sid);
+                sb_puts(out, ",\"season_id\":"); sb_json_str(out, seid);
+                sb_puts(out, ",\"id\":"); sb_json_str(out, eid);
+                sb_puts(out, ",\"listing_id\":"); sb_json_str(out, sid);
+                sb_puts(out, ",\"shortcut\":false,\"is_new\":false}],\"meta\":{\"versions_considered\":false,\"marathon_interrupt\":false,\"alternate_panel\":{}},\"episode_image_path\":\"\"}");
+            } else {
+                sb_puts(out, "{\"total\":0,\"data\":[],\"meta\":{\"versions_considered\":false,\"marathon_interrupt\":false,\"alternate_panel\":{}},\"episode_image_path\":\"\"}");
             }
-            char eid[256];
-            snprintf(eid, sizeof(eid), "%d.%d.kaa.sub.kaa", aid, target_num);
-            char sid[32], seid[40];
-            snprintf(sid, sizeof(sid), "%d", aid);
-            snprintf(seid, sizeof(seid), "%d.1", aid);
-            sb_puts(out, "{\"total\":1,\"data\":[{");
-            sb_printf(out, "\"playhead\":%d,\"fully_watched\":%s,\"never_watched\":%s,\"completion_status\":%s,\"panel\":",
-                      playhead, fully ? "true" : "false", never_watched ? "true" : "false", fully ? "true" : "false");
-            // Build episode panel (browse object shape) with a temp key swap.
-            const ProviderEpisode *tep = NULL;
-            for (int i = 0; i < n; i++) if (eps[i].number == target_num) { tep = &eps[i]; break; }
-            ProviderEpisode synth;
-            if (!tep) { make_synth_ep(&synth, target_num, NULL); tep = &synth; }
-            StrBuf panel; sb_init(&panel);
-            wasabi_episode_object(&panel, m, tep, "kaa", "sub", "kaa");
-            sb_append(out, panel.buf, panel.len);
-            sb_free(&panel);
-            if (tep == &synth) provider_episode_free(&synth);
-            sb_puts(out, ",\"media_type\":\"episode\",\"series_id\":"); sb_json_str(out, sid);
-            sb_puts(out, ",\"season_id\":"); sb_json_str(out, seid);
-            sb_puts(out, ",\"id\":"); sb_json_str(out, eid);
-            sb_puts(out, ",\"listing_id\":"); sb_json_str(out, sid);
-            sb_puts(out, ",\"shortcut\":false,\"is_new\":false}],\"meta\":{\"versions_considered\":false,\"marathon_interrupt\":false,\"alternate_panel\":{}},\"episode_image_path\":\"\"}");
         } else {
             sb_puts(out, "{\"total\":0,\"data\":[],\"meta\":{\"versions_considered\":false,\"marathon_interrupt\":false,\"alternate_panel\":{}},\"episode_image_path\":\"\"}");
         }
