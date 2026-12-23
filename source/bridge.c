@@ -333,6 +333,9 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
             }
             free(parts);
             if (cnt == 0) { sb_free(&arr); wasabi_empty_list(out); return 0; }
+            // The client fetches every season's episodes back-to-back right after
+            // this; warm them all in parallel now so those requests hit cache.
+            provider_prefetch_series(aid);
             list_response_from_items(out, arr.buf, arr.len, cnt);
             sb_free(&arr);
             return 0;

@@ -174,12 +174,13 @@ void http_response_free(HttpResponse *r) {
     r->len = 0;
 }
 
-// Concurrent GETs via the curl multi interface: still one thread and one bsd
-// session, just several sockets in flight. Used for KAA episode pages, which
-// otherwise cost one serial round-trip each.
-int http_get_multi(const char *const *urls, int n,
-                   const char *const *headers, int nheaders,
-                   long timeout_sec, HttpResponse *outs) {
+// Concurrent requests via the curl multi interface: still one thread and one
+// bsd session, just several sockets in flight. Used for KAA episode pages and
+// fsearch resolves, which otherwise cost one serial round-trip each.
+// bodies[i] == NULL -> GET; otherwise POST with that body.
+int http_multi(const char *const *urls, const char *const *bodies, int n,
+               const char *const *headers, int nheaders,
+               long timeout_sec, HttpResponse *outs) {
     http_global_init_once();
     if (!urls || !outs || n <= 0) return 0;
     if (n > HTTP_MULTI_MAX) n = HTTP_MULTI_MAX;
@@ -220,7 +221,15 @@ int http_get_multi(const char *const *urls, int n,
         curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L);
         if (hdrs) curl_easy_setopt(e, CURLOPT_HTTPHEADER, hdrs);
-        curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
+        if (bodies && bodies[i]) {
+            // POSTFIELDS does not copy; the caller's body must stay valid for
+            // the (synchronous) duration of this call.
+            curl_easy_setopt(e, CURLOPT_POST, 1L);
+            curl_easy_setopt(e, CURLOPT_POSTFIELDS, bodies[i]);
+            curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE, (long)strlen(bodies[i]));
+        } else {
+            curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
+        }
         curl_easy_setopt(e, CURLOPT_PRIVATE, (void *)(uintptr_t)i);
         if (curl_multi_add_handle(m, e) == CURLM_OK) added++;
     }
@@ -288,6 +297,12 @@ int http_get_multi(const char *const *urls, int n,
     if (hdrs) curl_slist_free_all(hdrs);
     curl_multi_cleanup(m);
     return okc;
+}
+
+int http_get_multi(const char *const *urls, int n,
+                   const char *const *headers, int nheaders,
+                   long timeout_sec, HttpResponse *outs) {
+    return http_multi(urls, NULL, n, headers, nheaders, timeout_sec, outs);
 }
 
 int http_get(const char *url, const char *referer, const char *user_agent,

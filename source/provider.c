@@ -884,6 +884,182 @@ int kaa_fetch_episodes(const char *slug, int aid_hint, KaaEpisode **out_eps, int
     return 0;
 }
 
+// Warm every season of a franchise's KAA episode pages into the SD cache, in
+// parallel, so the client's serial per-season episode requests (which it fires
+// back-to-back when a detail page opens) are cache hits instead of one cold
+// crawl each. Called when the seasons list is requested. Three parallel waves:
+//   A) fsearch slug resolves (POST) for seasons without a persisted slug,
+//   B) page-1 fetches (to learn each season's page list),
+//   C) all remaining pages across all seasons.
+// Already-cached items are skipped, so repeat views cost only SD reads.
+#define PF_MAX_SEASONS 16
+void provider_prefetch_series(int aid) {
+    int *parts = NULL; int np = 0;
+    if (provider_series_parts(aid, &parts, &np) != 0 || np <= 0) return;
+
+    struct PF { int aid; MediaInfo *m; char *slug; };
+    struct PF pf[PF_MAX_SEASONS];
+    int npf = 0;
+    for (int i = 0; i < np && npf < PF_MAX_SEASONS; i++) {
+        int said = parts[i];
+        if (provider_is_unplayable(said)) continue;
+        MediaInfo *m = anilist_fetch(said, 0);
+        if (!m) continue;
+        pf[npf].aid = said; pf[npf].m = m; pf[npf].slug = NULL;
+        char skey[48]; snprintf(skey, sizeof(skey), "kslug:%d", said);
+        char *sraw = NULL; size_t slen = 0;
+        if (cache_get(skey, &sraw, &slen) && sraw && slen > 0) {
+            if (sraw[0] != '-') { pf[npf].slug = sraw; slug_cache_put(said, sraw); }
+            else { free(sraw); media_free(m); continue; }   // known no-match
+        }
+        npf++;
+    }
+    free(parts);
+    if (npf == 0) return;
+
+    const char *json_hdrs[] = { "Accept: application/json", "Content-Type: application/json" };
+    const char *get_hdrs[] = { "Accept: application/json" };
+
+    // Wave A: parallel fsearch for seasons lacking a persisted slug.
+    char (*fbody)[512] = malloc((size_t)npf * 512);
+    int fsidx[PF_MAX_SEASONS]; int nfs = 0;
+    const char *furl[PF_MAX_SEASONS]; const char *fbodies[PF_MAX_SEASONS];
+    if (fbody) {
+        for (int i = 0; i < npf; i++) {
+            if (pf[i].slug) continue;
+            char queries[3][128];
+            if (build_kaa_queries(pf[i].m, queries, 3) == 0) continue;
+            StrBuf b; sb_init(&b);
+            sb_puts(&b, "{\"page\":1,\"query\":"); sb_json_str(&b, queries[0]); sb_putc(&b, '}');
+            snprintf(fbody[nfs], 512, "%s", b.buf ? b.buf : "{}");
+            sb_free(&b);
+            furl[nfs] = "https://kaa.al/api/fsearch";
+            fbodies[nfs] = fbody[nfs];
+            fsidx[nfs] = i;
+            nfs++;
+        }
+        for (int off = 0; off < nfs; off += HTTP_MULTI_MAX) {
+            int batch = nfs - off; if (batch > HTTP_MULTI_MAX) batch = HTTP_MULTI_MAX;
+            HttpResponse rs[HTTP_MULTI_MAX];
+            http_multi(furl + off, fbodies + off, batch, json_hdrs, 2, 20, rs);
+            for (int k = 0; k < batch; k++) {
+                int i = fsidx[off + k];
+                if (rs[k].ok && rs[k].status == 200 && rs[k].data && rs[k].len) {
+                    Arena a; arena_init(&a);
+                    JVal *root = json_parse(&a, rs[k].data, rs[k].len);
+                    const JVal *res = jobj_get(root, "result");
+                    double best = 0; char bestslug[160] = "";
+                    for (int j = 0; res && j < jlen(res) && j < 40; j++) {
+                        const JVal *c = jidx(res, (size_t)j);
+                        const char *slug = jstr(jobj_get(c, "slug"), NULL);
+                        if (!slug || !*slug) continue;
+                        double sc = score_kaa_candidate(c, pf[i].m);
+                        if (sc > best) { best = sc; snprintf(bestslug, sizeof(bestslug), "%s", slug); }
+                    }
+                    arena_free(&a);
+                    if (best >= 0.55 && bestslug[0]) {
+                        pf[i].slug = str_dup(bestslug);
+                        slug_cache_put(pf[i].aid, bestslug);
+                        char skey[48]; snprintf(skey, sizeof(skey), "kslug:%d", pf[i].aid);
+                        cache_put(skey, bestslug, strlen(bestslug), 7 * 86400);
+                    }
+                }
+                http_response_free(&rs[k]);
+            }
+        }
+    }
+    free(fbody);
+    // Serial fallback for seasons the primary query didn't confidently resolve.
+    for (int i = 0; i < npf; i++) {
+        if (pf[i].slug) continue;
+        char *slug = NULL;
+        if (kaa_resolve_slug(pf[i].m, &slug, NULL) == 0 && slug) pf[i].slug = slug;
+        else free(slug);
+    }
+
+    // Wave B: parallel page-1 fetch for resolved slugs whose page 1 isn't cached.
+    char (*p1url)[512] = malloc((size_t)npf * 512);
+    int p1idx[PF_MAX_SEASONS]; int np1 = 0;
+    const char *p1urls[PF_MAX_SEASONS];
+    if (p1url) {
+        for (int i = 0; i < npf; i++) {
+            if (!pf[i].slug) continue;
+            char key[256]; snprintf(key, sizeof(key), "kep:%s:1", pf[i].slug);
+            char *raw = NULL; size_t rlen = 0;
+            if (cache_get(key, &raw, &rlen)) { free(raw); continue; }
+            snprintf(p1url[np1], 512, "https://kaa.al/api/show/%s/episodes?ep=1&lang=ja-JP", pf[i].slug);
+            p1urls[np1] = p1url[np1];
+            p1idx[np1] = i;
+            np1++;
+        }
+        for (int off = 0; off < np1; off += HTTP_MULTI_MAX) {
+            int batch = np1 - off; if (batch > HTTP_MULTI_MAX) batch = HTTP_MULTI_MAX;
+            HttpResponse rs[HTTP_MULTI_MAX];
+            http_multi(p1urls + off, NULL, batch, get_hdrs, 1, 20, rs);
+            for (int k = 0; k < batch; k++) {
+                int i = p1idx[off + k];
+                if (rs[k].ok && rs[k].status == 200 && rs[k].data && rs[k].len) {
+                    char key[256]; snprintf(key, sizeof(key), "kep:%s:1", pf[i].slug);
+                    cache_put(key, rs[k].data, rs[k].len, 1800);
+                }
+                http_response_free(&rs[k]);
+            }
+        }
+    }
+    free(p1url);
+
+    // Wave C: all remaining pages across all seasons, in parallel batches.
+    struct Need { const char *slug; int start; };
+    struct Need *needs = NULL; int nn = 0, ncap = 0;
+    for (int i = 0; i < npf; i++) {
+        if (!pf[i].slug) continue;
+        char key[256]; snprintf(key, sizeof(key), "kep:%s:1", pf[i].slug);
+        char *raw = NULL; size_t rlen = 0;
+        if (!cache_get(key, &raw, &rlen) || !raw) { free(raw); continue; }
+        Arena a; arena_init(&a);
+        JVal *root = json_parse(&a, raw, rlen);
+        free(raw);
+        const JVal *pages = jobj_get(root, "pages");
+        int npg = pages ? jlen(pages) : 0;
+        for (int pi = 1; pi < npg && pi < 30; pi++) {
+            const JVal *pg = jidx(pages, (size_t)pi);
+            int start = (int)jint(jidx(jobj_get(pg, "eps"), 0), 0);
+            if (start <= 0) continue;
+            char k2[256]; snprintf(k2, sizeof(k2), "kep:%s:%d", pf[i].slug, start);
+            char *r2 = NULL; size_t l2 = 0;
+            if (cache_get(k2, &r2, &l2)) { free(r2); continue; }
+            if (nn == ncap) {
+                int nc = ncap ? ncap * 2 : 32;
+                struct Need *t = realloc(needs, (size_t)nc * sizeof(*needs));
+                if (!t) break;
+                needs = t; ncap = nc;
+            }
+            needs[nn].slug = pf[i].slug; needs[nn].start = start; nn++;
+        }
+        arena_free(&a);
+    }
+    for (int off = 0; off < nn; off += HTTP_MULTI_MAX) {
+        int batch = nn - off; if (batch > HTTP_MULTI_MAX) batch = HTTP_MULTI_MAX;
+        char urls[HTTP_MULTI_MAX][512]; const char *up[HTTP_MULTI_MAX];
+        for (int k = 0; k < batch; k++) {
+            snprintf(urls[k], sizeof(urls[k]), "https://kaa.al/api/show/%s/episodes?ep=%d&lang=ja-JP",
+                     needs[off + k].slug, needs[off + k].start);
+            up[k] = urls[k];
+        }
+        HttpResponse rs[HTTP_MULTI_MAX];
+        http_multi(up, NULL, batch, get_hdrs, 1, 20, rs);
+        for (int k = 0; k < batch; k++) {
+            if (rs[k].ok && rs[k].status == 200 && rs[k].data && rs[k].len) {
+                char key[256]; snprintf(key, sizeof(key), "kep:%s:%d", needs[off + k].slug, needs[off + k].start);
+                cache_put(key, rs[k].data, rs[k].len, 1800);
+            }
+            http_response_free(&rs[k]);
+        }
+    }
+    free(needs);
+    for (int i = 0; i < npf; i++) { media_free(pf[i].m); free(pf[i].slug); }
+}
+
 // ---------------------------------------------------------------- KAA episode servers + Krussdomi HTML
 static char *extract_query_param(const char *url, const char *key) {
     if (!url || !key) return NULL;

@@ -110,6 +110,9 @@ const KaaSubtitle *kruss_pick_english(const KrussInfo *ki);
 // usable franchise key (used for cheap card dedup; malloc result).
 char *strip_title_suffix_dup(const char *s);
 int provider_series_root(int aid);                                // earliest season (follows prequels)
+// Warm all seasons' KAA episode pages into the SD cache in parallel, so the
+// client's serial per-season episode requests hit cache. Call at seasons-list time.
+void provider_prefetch_series(int aid);
 // Ordered season AniList ids, earliest first. On success *out_parts is malloc'd
 // (free it) and *out_count is set (>=1). Returns 0 / -1. Cached per root.
 int provider_series_parts(int aid, int **out_parts, int *out_count);
