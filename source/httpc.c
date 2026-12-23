@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <curl/curl.h>
 
@@ -171,6 +172,122 @@ void http_response_free(HttpResponse *r) {
     free(r->data);
     r->data = NULL;
     r->len = 0;
+}
+
+// Concurrent GETs via the curl multi interface: still one thread and one bsd
+// session, just several sockets in flight. Used for KAA episode pages, which
+// otherwise cost one serial round-trip each.
+int http_get_multi(const char *const *urls, int n,
+                   const char *const *headers, int nheaders,
+                   long timeout_sec, HttpResponse *outs) {
+    http_global_init_once();
+    if (!urls || !outs || n <= 0) return 0;
+    if (n > HTTP_MULTI_MAX) n = HTTP_MULTI_MAX;
+    for (int i = 0; i < n; i++) memset(&outs[i], 0, sizeof(outs[i]));
+
+    CURLM *m = curl_multi_init();
+    if (!m) return 0;
+    // Keep the socket/TLS footprint modest on the console.
+    curl_multi_setopt(m, CURLMOPT_MAX_TOTAL_CONNECTIONS, 8L);
+
+    CURL *eh[HTTP_MULTI_MAX];
+    WriteBuf wb[HTTP_MULTI_MAX];
+    struct curl_slist *hdrs = NULL;
+    for (int i = 0; i < nheaders; i++) {
+        if (headers && headers[i] && *headers[i])
+            hdrs = curl_slist_append(hdrs, headers[i]);
+    }
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+        eh[i] = NULL;
+        memset(&wb[i], 0, sizeof(wb[i]));
+        wb[i].max = 8u * 1024u * 1024u;
+        if (!urls[i] || !*urls[i]) continue;
+        CURL *e = curl_easy_init();
+        if (!e) continue;
+        eh[i] = e;
+        curl_easy_setopt(e, CURLOPT_URL, urls[i]);
+        curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(e, CURLOPT_MAXREDIRS, 5L);
+        curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 8L);
+        curl_easy_setopt(e, CURLOPT_TIMEOUT, timeout_sec > 0 ? timeout_sec : 25L);
+        curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, write_cb);
+        curl_easy_setopt(e, CURLOPT_WRITEDATA, &wb[i]);
+        curl_easy_setopt(e, CURLOPT_USERAGENT, HTTPC_CHROME_UA);
+        curl_easy_setopt(e, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L);
+        if (hdrs) curl_easy_setopt(e, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(e, CURLOPT_PRIVATE, (void *)(uintptr_t)i);
+        if (curl_multi_add_handle(m, e) == CURLM_OK) added++;
+    }
+
+    int still_running = 0;
+    if (added) {
+        curl_multi_perform(m, &still_running);
+        time_t deadline = time(NULL) + (timeout_sec > 0 ? timeout_sec : 25L) + 5;
+        while (still_running) {
+            int numfds = 0;
+            CURLMcode mc = curl_multi_wait(m, NULL, 0, 200, &numfds);
+            if (mc != CURLM_OK) {
+                // No usable wait primitive: drive perform() with a short sleep.
+                struct timespec ts = { 0, 20 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+            }
+            mc = curl_multi_perform(m, &still_running);
+            if (mc != CURLM_OK) break;
+            if (time(NULL) > deadline) break;   // per-handle TIMEOUTs also bound this
+        }
+    }
+
+    // Drain completion messages; PRIVATE carries the request index.
+    CURLMsg *q;
+    int left = 0;
+    while ((q = curl_multi_info_read(m, &left)) != NULL) {
+        if (q->msg != CURLMSG_DONE) continue;
+        void *priv = NULL;
+        curl_easy_getinfo(q->easy_handle, CURLINFO_PRIVATE, &priv);
+        int idx = (int)(uintptr_t)priv;
+        if (idx < 0 || idx >= n) continue;
+        outs[idx].curl_code = (int)q->data.result;
+        outs[idx].ok = (q->data.result == CURLE_OK);
+        if (q->data.result != CURLE_OK)
+            snprintf(outs[idx].error, sizeof(outs[idx].error), "%s",
+                     curl_easy_strerror(q->data.result));
+    }
+
+    int okc = 0;
+    for (int i = 0; i < n; i++) {
+        if (!eh[i]) continue;
+        curl_multi_remove_handle(m, eh[i]);
+        curl_easy_getinfo(eh[i], CURLINFO_RESPONSE_CODE, &outs[i].status);
+        double tms = 0;
+        curl_easy_getinfo(eh[i], CURLINFO_TOTAL_TIME, &tms);
+        outs[i].total_ms = tms * 1000.0;
+        char *ct = NULL;
+        curl_easy_getinfo(eh[i], CURLINFO_CONTENT_TYPE, &ct);
+        if (ct) snprintf(outs[i].content_type, sizeof(outs[i].content_type), "%s", ct);
+        if (outs[i].ok && wb[i].overflow) {
+            outs[i].ok = 0;
+            snprintf(outs[i].error, sizeof(outs[i].error), "response too large");
+        }
+        if (outs[i].ok) okc++;
+        if (wb[i].data) {
+            outs[i].data = wb[i].data;
+            outs[i].len = wb[i].len;
+            outs[i].data[outs[i].len] = '\0';
+        } else {
+            outs[i].data = (char *)calloc(1, 1);
+            outs[i].len = 0;
+        }
+        curl_easy_cleanup(eh[i]);
+    }
+    if (hdrs) curl_slist_free_all(hdrs);
+    curl_multi_cleanup(m);
+    return okc;
 }
 
 int http_get(const char *url, const char *referer, const char *user_agent,

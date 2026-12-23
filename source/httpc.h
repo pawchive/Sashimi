@@ -27,6 +27,14 @@ int http_request(const char *method, const char *url,
                  long timeout_sec, HttpResponse *out);
 void http_response_free(HttpResponse *r);
 
+// Fetch up to HTTP_MULTI_MAX GET urls concurrently (curl multi; no threads,
+// one bsd session). outs[i] corresponds to urls[i]; free each with
+// http_response_free. Returns the number of successful (curl-ok) transfers.
+#define HTTP_MULTI_MAX 12
+int http_get_multi(const char *const *urls, int n,
+                   const char *const *headers, int nheaders,
+                   long timeout_sec, HttpResponse *outs);
+
 // Convenience wrappers. Return 0 on curl success (out->status has HTTP code).
 int http_get(const char *url, const char *referer, const char *user_agent,
              long timeout_sec, HttpResponse *out);

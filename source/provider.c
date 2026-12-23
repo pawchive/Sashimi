@@ -621,6 +621,23 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
     const char *cached = slug_cache_get(m->id);
     if (cached) { *out_slug = str_dup(cached); if (out_score) *out_score = 1.0; return 0; }
 
+    // Persisted resolution: the in-memory slug cache is lost on plugin reload,
+    // which used to re-run 1-3 fsearch round-trips per show on first view.
+    char skey[48];
+    snprintf(skey, sizeof(skey), "kslug:%d", m->id);
+    char *sraw = NULL; size_t slen = 0;
+    if (cache_get(skey, &sraw, &slen) && sraw && slen > 0) {
+        if (sraw[0] == '-') {           // negative result: no confident KAA match
+            free(sraw);
+            return -4;
+        }
+        slug_cache_put(m->id, sraw);
+        *out_slug = sraw;               // hand ownership to the caller
+        if (out_score) *out_score = 1.0;
+        return 0;
+    }
+    free(sraw);
+
     char queries[3][128];
     int nq = build_kaa_queries(m, queries, 3);
     if (nq == 0) return -2;
@@ -650,9 +667,11 @@ int kaa_resolve_slug(const MediaInfo *m, char **out_slug, double *out_score) {
         // -4: searches succeeded but nothing matched confidently -> the show is
         //     likely absent from KAA (usable as a "cannot play" signal).
         // -3: every fsearch call failed (network/backend) -> transient, retry later.
+        if (searched_ok) cache_put(skey, "-", 1, 86400);
         return searched_ok ? -4 : -3;
     }
     slug_cache_put(m->id, best_slug);
+    cache_put(skey, best_slug, strlen(best_slug), 7 * 86400);
     *out_slug = str_dup(best_slug);
     if (out_score) *out_score = best_score;
     return 0;
@@ -792,14 +811,48 @@ int kaa_fetch_episodes(const char *slug, int aid_hint, KaaEpisode **out_eps, int
     kaa_parse_episode_page(root, &arr, &count, &cap);
     const JVal *pages = jobj_get(root, "pages");
     int np = pages ? jlen(pages) : 0;
+    // Collect the remaining page starts; SD-cached pages are parsed directly,
+    // the rest are fetched concurrently (one serial round-trip per page used to
+    // cost ~0.4-0.9 s each, e.g. 4.4 s for a 500-episode season).
+    int starts[30];
+    int nstarts = 0;
     for (int pi = 1; pi < np && pi < 30; pi++) {
         const JVal *pg = jidx(pages, (size_t)pi);
         const JVal *eps = jobj_get(pg, "eps");
         int start = (int)jint(jidx(eps, 0), 0);
         if (start <= 0) continue;
+        char key[256];
+        snprintf(key, sizeof(key), "kep:%s:%d", slug, start);
         JVal *pr = NULL;
-        if (kaa_fetch_episode_page_arena(slug, start, &a, &pr) != 0) continue;
-        kaa_parse_episode_page(pr, &arr, &count, &cap);
+        if (parse_cached_json(&a, key, &pr)) {
+            kaa_parse_episode_page(pr, &arr, &count, &cap);
+            continue;
+        }
+        starts[nstarts++] = start;
+    }
+    for (int off = 0; off < nstarts; off += HTTP_MULTI_MAX) {
+        int batch = nstarts - off;
+        if (batch > HTTP_MULTI_MAX) batch = HTTP_MULTI_MAX;
+        char urls[HTTP_MULTI_MAX][512];
+        const char *up[HTTP_MULTI_MAX];
+        HttpResponse rs[HTTP_MULTI_MAX];
+        for (int i = 0; i < batch; i++) {
+            snprintf(urls[i], sizeof(urls[i]),
+                     "https://kaa.al/api/show/%s/episodes?ep=%d&lang=ja-JP", slug, starts[off + i]);
+            up[i] = urls[i];
+        }
+        const char *hdrs[] = { "Accept: application/json" };
+        http_get_multi(up, batch, hdrs, 1, 20, rs);
+        for (int i = 0; i < batch; i++) {
+            if (rs[i].ok && rs[i].status == 200 && rs[i].data && rs[i].len) {
+                char key[256];
+                snprintf(key, sizeof(key), "kep:%s:%d", slug, starts[off + i]);
+                cache_put(key, rs[i].data, rs[i].len, 1800);
+                JVal *pr = json_parse(&a, rs[i].data, rs[i].len);
+                if (pr) kaa_parse_episode_page(pr, &arr, &count, &cap);
+            }
+            http_response_free(&rs[i]);
+        }
     }
     arena_free(&a);
     // Sort by number (simple insertion sort; lists can be ~1000)
