@@ -202,6 +202,29 @@ static int handle_auth_static(const char *path, const char *query, const char *b
 }
 
 // ---------------------------------------------------------------- catalog
+// Given a merged series' season id "root.seq" (seq optional), resolve the AniList
+// Media id of that season (the id used for its episodes/playback).
+static int season_aid_for(int root, int seq) {
+    int *parts = NULL; int n = 0;
+    if (provider_series_parts(root, &parts, &n) != 0 || n <= 0) return root;
+    int aid = (seq >= 1 && seq <= n) ? parts[seq - 1] : parts[0];
+    free(parts);
+    return aid;
+}
+
+// Resolve a season's AniList Media id to (franchise root id, 1-based season number).
+static void series_root_seq(int aid, int *root_out, int *seq_out) {
+    int *parts = NULL; int n = 0;
+    int root = aid, seq = 1;
+    if (provider_series_parts(aid, &parts, &n) == 0 && n > 0) {
+        root = parts[0];
+        for (int i = 0; i < n; i++) if (parts[i] == aid) { seq = i + 1; break; }
+    }
+    free(parts);
+    if (root_out) *root_out = root;
+    if (seq_out) *seq_out = seq;
+}
+
 static int handle_cms(const char *path, const char *query, StrBuf *out, int *status, int first_ns,
                       char segs[][300]) {
     // find first known CMS kind segment
@@ -229,8 +252,8 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
             MediaInfo *m = aid > 0 ? get_media(aid, 0) : NULL;
             if (!m) continue;
             // Omit shows with no playable episodes (no KAA videos) from card
-            // objects too, so home/browse/search never render a 502 card.
-            if (!is_ep && provider_is_unplayable(aid)) { media_free(m); continue; }
+            // objects too, and fold sequel seasons behind their first season.
+            if (!is_ep && (provider_is_unplayable(aid) || m->prequel_id)) { media_free(m); continue; }
             if (count) sb_putc(&items, ',');
             if (is_ep) {
                 ProviderEpisode pe;
@@ -254,55 +277,79 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
         int wants_seasons = 0;
         for (int j = kind_idx + 2; j < 12 && segs[j][0]; j++)
             if (strcmp(segs[j], "seasons") == 0) wants_seasons = 1;
-        MediaInfo *m = aid > 0 ? get_media(aid, wants_seasons ? 0 : 1) : NULL;
-        if (!m) { wasabi_empty_list(out); return 0; }
+        if (aid <= 0) { wasabi_empty_list(out); return 0; }
+        int *parts = NULL; int np = 0;
+        int root = aid;
+        if (provider_series_parts(aid, &parts, &np) == 0 && np > 0) root = parts[0];
         if (wants_seasons) {
-            sb_puts(out, "{\"total\":1,\"data\":[");
-            wasabi_season_object(out, m);
-            sb_puts(out, "],\"meta\":{}}");
-        } else {
-            sb_puts(out, "{\"data\":[");
-            wasabi_series_info_v2(out, m);
-            sb_puts(out, "]}");
+            // One season object per franchise season (earliest first).
+            StrBuf arr; sb_init(&arr);
+            int cnt = 0;
+            for (int i = 0; i < np && i < 24; i++) {
+                MediaInfo *sm = get_media(parts[i], 0);
+                if (!sm) continue;
+                if (cnt) sb_putc(&arr, ',');
+                wasabi_season_object_at(&arr, sm, root, i + 1);
+                cnt++;
+                media_free(sm);
+            }
+            free(parts);
+            if (cnt == 0) { sb_free(&arr); wasabi_empty_list(out); return 0; }
+            list_response_from_items(out, arr.buf, arr.len, cnt);
+            sb_free(&arr);
+            return 0;
         }
+        // Series info uses the franchise root's detail.
+        MediaInfo *m = get_media(root, 1);
+        free(parts);
+        if (!m) { wasabi_empty_list(out); return 0; }
+        sb_puts(out, "{\"data\":[");
+        wasabi_series_info_v2(out, m);
+        sb_puts(out, "]}");
         media_free(m);
         return 0;
     }
     if (strcmp(kind, "seasons") == 0 && segs[kind_idx + 1][0]) {
-        int aid = parse_aid(segs[kind_idx + 1]);
-        MediaInfo *m = aid > 0 ? get_media(aid, 0) : NULL;
-        if (!m) { wasabi_empty_list(out); return 0; }
+        // Season id is "{root}.{seq}"; map it to that season's AniList Media.
+        const char *sid = segs[kind_idx + 1];
+        int root = atoi(sid);
+        const char *dot = strchr(sid, '.');
+        int seq = (dot && dot[1]) ? atoi(dot + 1) : 1;
+        if (seq < 1) seq = 1;
+        int season_aid = (root > 0) ? season_aid_for(root, seq) : 0;
+        if (season_aid <= 0) season_aid = root;
+        MediaInfo *rm = get_media(root, 0);
+        if (!rm) { wasabi_empty_list(out); return 0; }
         ProviderEpisode *eps = NULL; int n = 0; char *show = NULL;
-        int rc = provider_episodes(aid, &eps, &n, &show);
+        int rc = provider_episodes(season_aid, &eps, &n, &show);
         free(show);
         StrBuf items; sb_init(&items);
         int cnt = 0;
         if (rc == 0 && n > 0) {
             for (int i = 0; i < n && i < 300; i++) {
                 if (cnt) sb_putc(&items, ',');
-                wasabi_episode_object(&items, m, &eps[i], "kaa", "sub", "kaa");
+                wasabi_episode_object_season(&items, rm, season_aid, &eps[i], "kaa", "sub", "kaa", seq);
                 cnt++;
             }
             free_provider_eps(eps, n);
+            n = 0;
+            eps = NULL;
         }
         if (cnt == 0) {
             // A NOT_YET_RELEASED title with an empty episodes list crashes the
-            // client (data abort, "missing episode map entry"), so keep one
-            // "Coming Soon" row for it. For anything else with zero KAA
-            // episodes (airs/finished shows the provider simply lacks), leave
-            // the list empty: a tappable "Coming Soon" row is what led to the
-            // 502 "something went wrong" screen, and there is nothing to play.
-            if (m->status && strcmp(m->status, "NOT_YET_RELEASED") == 0) {
+            // client, so keep one "Coming Soon" row for it. Otherwise leave the
+            // list empty (see below).
+            if (rm->status && strcmp(rm->status, "NOT_YET_RELEASED") == 0) {
                 ProviderEpisode pe;
                 make_synth_ep(&pe, 1, "Coming Soon");
-                wasabi_episode_object(&items, m, &pe, "kaa", "sub", "kaa-1");
+                wasabi_episode_object_season(&items, rm, season_aid, &pe, "kaa", "sub", "kaa-1", seq);
                 provider_episode_free(&pe);
                 cnt = 1;
             }
         }
         list_response_from_items(out, items.buf, items.len, cnt);
         sb_free(&items);
-        media_free(m);
+        media_free(rm);
         return 0;
     }
     if (strcmp(kind, "episodes") == 0 && segs[kind_idx + 1][0]) {
@@ -310,16 +357,18 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
         if (parse_eid_parts(segs[kind_idx + 1], &aid, &num, prov, sizeof(prov), cat, sizeof(cat), slug, sizeof(slug)) != 0) {
             wasabi_empty_list(out); return 0;
         }
-        MediaInfo *m = get_media(aid, 0);
-        if (!m) { wasabi_empty_list(out); return 0; }
+        int root = aid, seq = 1;
+        series_root_seq(aid, &root, &seq);
+        MediaInfo *rm = get_media(root, 0);
+        if (!rm) { wasabi_empty_list(out); return 0; }
         StrBuf item; sb_init(&item);
         ProviderEpisode pe;
         if (provider_episode_get(aid, num, &pe) != 0) make_synth_ep(&pe, num, NULL);
-        wasabi_episode_object(&item, m, &pe, prov, cat, "kaa");
+        wasabi_episode_object_season(&item, rm, aid, &pe, prov, cat, "kaa", seq);
         provider_episode_free(&pe);
         list_response_from_items(out, item.buf, item.len, 1);
         sb_free(&item);
-        media_free(m);
+        media_free(rm);
         return 0;
     }
     if (strcmp(kind, "movies") == 0 || strcmp(kind, "movie_listings") == 0) {
@@ -339,6 +388,8 @@ static void build_media_items(StrBuf *items, MediaInfo **medias, int count, int 
         if (!m) continue;
         if (m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0))
             continue;
+        if (m->prequel_id)
+            continue;   // sequel season: the franchise's first season owns the card
         if (provider_is_unplayable(m->id))
             continue;
         if (!first) sb_putc(items, ',');
@@ -408,6 +459,7 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
                     MediaInfo *m = items[i];
                     if (!m) continue;
                     if (m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0)) continue;
+                    if (m->prequel_id) continue;
                     if (only_movies && !(m->format && strcmp(m->format, "MOVIE") == 0)) continue;
                     if (provider_is_unplayable(m->id)) continue;
                     if (!first) sb_putc(&arr, ',');
@@ -657,6 +709,7 @@ static int handle_home(const char *path, StrBuf *out) {
                 MediaInfo *m = items[i];
                 if (!m) continue;
                 if (m->status && strcmp(m->status, "NOT_YET_RELEASED") == 0) continue;
+                if (m->prequel_id) continue;
                 if (provider_is_unplayable(m->id)) continue;
                 hero = m; break;
             }
@@ -681,6 +734,10 @@ static int handle_home(const char *path, StrBuf *out) {
             for (int i = 0; i < count; i++) {
                 MediaInfo *m = items[i];
                 if (m && m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0)) {
+                    media_free(m);
+                    continue;
+                }
+                if (m && m->prequel_id) {
                     media_free(m);
                     continue;
                 }

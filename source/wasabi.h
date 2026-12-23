@@ -13,9 +13,17 @@ void wasabi_set_card_cover_xl(int use_extra_large);
 void wasabi_series_object(StrBuf *sb, const MediaInfo *m);
 void wasabi_series_info_v2(StrBuf *sb, const MediaInfo *m);
 void wasabi_season_object(StrBuf *sb, const MediaInfo *m);
+// Season object belonging to a merged series: series_aid is the franchise root,
+// season_number is 1-based. m is the season's own Media (title/episode count/etc).
+void wasabi_season_object_at(StrBuf *sb, const MediaInfo *m, int series_aid, int season_number);
 void wasabi_append_episode_images(StrBuf *sb, const MediaInfo *m, const char *image_url);
 void wasabi_episode_object(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
                            const char *provider, const char *category, const char *ep_slug);
+// Episode of a merged series: series_m is the franchise root (series title/art),
+// season_aid is the AniList Media of that season (drives the eid), season_number 1-based.
+void wasabi_episode_object_season(StrBuf *sb, const MediaInfo *series_m, int season_aid,
+                                  const ProviderEpisode *ep, const char *provider,
+                                  const char *category, const char *ep_slug, int season_number);
 void wasabi_episode_item(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,
                          const char *provider, const char *category, const char *ep_slug);
 void wasabi_episode_panel_metadata(StrBuf *sb, const MediaInfo *m, const ProviderEpisode *ep,

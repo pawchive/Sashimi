@@ -22,14 +22,16 @@ static const char *AL_LIST_FIELDS =
     "id title{romaji english native} coverImage{large extraLarge} bannerImage "
     "format season seasonYear episodes duration status isAdult genres "
     "startDate{year month day} studios(isMain:true){nodes{name isAnimationStudio}} "
-    "nextAiringEpisode{episode airingAt}";
+    "nextAiringEpisode{episode airingAt} "
+    "relations{edges{relationType node{id type format}}}";
 
 static const char *AL_FULL_FIELDS =
     "id title{romaji english native} description(asHtml:false) "
     "coverImage{large extraLarge} bannerImage format season seasonYear episodes duration "
     "status isAdult genres startDate{year month day} synonyms "
     "studios(isMain:true){nodes{name isAnimationStudio}} "
-    "nextAiringEpisode{episode airingAt}";
+    "nextAiringEpisode{episode airingAt} "
+    "relations{edges{relationType node{id type format}}}";
 
 void provider_init(void) {
     // curl is initialized lazily on the first request; the SD cache needs its dir.
@@ -81,6 +83,8 @@ MediaInfo *media_copy(const MediaInfo *s) {
     m->ngenres = s->ngenres > 8 ? 8 : s->ngenres;
     for (int i = 0; i < m->ngenres; i++) m->genres[i] = str_dup(s->genres[i]);
     m->studio = s->studio ? str_dup(s->studio) : NULL;
+    m->prequel_id = s->prequel_id;
+    m->sequel_id = s->sequel_id;
     return m;
 }
 
@@ -139,6 +143,28 @@ static MediaInfo *parse_media(const JVal *o) {
     if (!m->studio) m->studio = str_dup("");
     if (!m->episodes && m->season_year == 0) {
         // fine; caller can handle unknown metadata
+    }
+    // Sequel seasons: AniList links continuation seasons with SEQUEL/PREQUEL
+    // edges. Record only TV/ONA/OVA continuations (ignore movies/specials) so
+    // the bridge can group seasons under one series instead of one title each.
+    {
+        const JVal *rel = jobj_get(o, "relations");
+        const JVal *edges = jobj_get(rel, "edges");
+        for (int i = 0; edges && i < jlen(edges); i++) {
+            const JVal *e = jidx(edges, (size_t)i);
+            const char *rt = jstr(jobj_get(e, "relationType"), "");
+            const JVal *node = jobj_get(e, "node");
+            const char *nt = jstr(jobj_get(node, "type"), "");
+            const char *nf = jstr(jobj_get(node, "format"), "");
+            int season_node = (strcmp(nt, "ANIME") == 0) &&
+                (strcmp(nf, "TV") == 0 || strcmp(nf, "TV_SHORT") == 0 ||
+                 strcmp(nf, "ONA") == 0 || strcmp(nf, "OVA") == 0);
+            if (!season_node) continue;
+            int nid = (int)jint(jobj_get(node, "id"), 0);
+            if (nid <= 0) continue;
+            if (strcmp(rt, "PREQUEL") == 0 && !m->prequel_id) m->prequel_id = nid;
+            else if (strcmp(rt, "SEQUEL") == 0 && !m->sequel_id) m->sequel_id = nid;
+        }
     }
     return m;
 }
@@ -354,6 +380,69 @@ int anilist_recommendations(int id, MediaInfo ***out_items, int *out_count) {
     *out_items = arr;
     *out_count = cnt;
     return arr ? 0 : -1;
+}
+
+// ---------------------------------------------------------------- season grouping
+// AniList stores sequel seasons as separate Media entries linked by SEQUEL/PREQUEL
+// edges; see MediaInfo.prequel_id/sequel_id. These helpers collapse the chain so
+// "Dan Da Dan" is one series with ordered seasons instead of several titles.
+
+#define SERIES_PARTS_MAX 40
+#define SERIES_CHAIN_N 40
+typedef struct { int root; int count; int parts[SERIES_PARTS_MAX]; } SeriesChain;
+static SeriesChain g_chain[SERIES_CHAIN_N];
+static int g_chain_next = 0;
+
+int provider_series_root(int aid) {
+    if (aid <= 0) return aid;
+    int cur = aid;
+    for (int guard = 0; guard < 20; guard++) {
+        MediaInfo *m = anilist_fetch(cur, 0);
+        if (!m || m->prequel_id <= 0) { media_free(m); return cur; }
+        cur = m->prequel_id;
+        media_free(m);
+    }
+    return cur;
+}
+
+int provider_series_parts(int aid, int **out_parts, int *out_count) {
+    if (out_parts) *out_parts = NULL;
+    if (out_count) *out_count = 0;
+    if (aid <= 0) return -1;
+    int root = provider_series_root(aid);
+    for (int i = 0; i < SERIES_CHAIN_N; i++) {
+        if (g_chain[i].count > 0 && g_chain[i].root == root) {
+            int *cp = (int *)malloc((size_t)g_chain[i].count * sizeof(int));
+            if (!cp) return -1;
+            memcpy(cp, g_chain[i].parts, (size_t)g_chain[i].count * sizeof(int));
+            *out_parts = cp;
+            *out_count = g_chain[i].count;
+            return 0;
+        }
+    }
+    int parts[SERIES_PARTS_MAX];
+    int n = 0;
+    int cur = root;
+    while (n < SERIES_PARTS_MAX) {
+        parts[n++] = cur;
+        MediaInfo *m = anilist_fetch(cur, 0);
+        int next = (m && m->sequel_id > 0) ? m->sequel_id : 0;
+        media_free(m);
+        if (!next) break;
+        cur = next;
+    }
+    if (n <= 0) return -1;
+    SeriesChain *slot = &g_chain[g_chain_next];
+    g_chain_next = (g_chain_next + 1) % SERIES_CHAIN_N;
+    slot->root = root;
+    slot->count = n;
+    memcpy(slot->parts, parts, (size_t)n * sizeof(int));
+    int *cp = (int *)malloc((size_t)n * sizeof(int));
+    if (!cp) return -1;
+    memcpy(cp, parts, (size_t)n * sizeof(int));
+    *out_parts = cp;
+    *out_count = n;
+    return 0;
 }
 
 // ---------------------------------------------------------------- KAA caches

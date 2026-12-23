@@ -24,6 +24,8 @@ typedef struct {
     char *genres[8];
     int ngenres;
     char *studio;
+    int prequel_id;     // AniList id of the immediately preceding TV/ONA/OVA season (0 = none)
+    int sequel_id;      // AniList id of the immediately following TV/ONA/OVA season (0 = none)
 } MediaInfo;
 
 typedef struct {
@@ -99,6 +101,15 @@ int kaa_fetch_player_url(const char *show_slug, int number, const char *ep_short
 int krussdomi_fetch_info(const char *player_url, KrussInfo *out);
 void kruss_info_free(KrussInfo *ki);
 const KaaSubtitle *kruss_pick_english(const KrussInfo *ki);
+
+// ---------------------------------------------------------------- season grouping
+// AniList stores sequel seasons as separate Media entries linked by SEQUEL/PREQUEL.
+// These collapse them into one ordered franchisor chain so a show like
+// "Dan Da Dan" is one series with seasons instead of several separate titles.
+int provider_series_root(int aid);                                // earliest season (follows prequels)
+// Ordered season AniList ids, earliest first. On success *out_parts is malloc'd
+// (free it) and *out_count is set (>=1). Returns 0 / -1. Cached per root.
+int provider_series_parts(int aid, int **out_parts, int *out_count);
 
 // ---------------------------------------------------------------- provider episode flow (cached)
 typedef struct {
