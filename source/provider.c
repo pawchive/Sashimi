@@ -397,7 +397,9 @@ int provider_series_root(int aid) {
     if (aid <= 0) return aid;
     int cur = aid;
     for (int guard = 0; guard < 20; guard++) {
-        MediaInfo *m = anilist_fetch(cur, 1);
+        // List fetch (full=0) carries prequel/sequel relations and is already
+        // cached from card browsing; a full detail fetch here would be cold.
+        MediaInfo *m = anilist_fetch(cur, 0);
         if (!m || m->prequel_id <= 0) { media_free(m); return cur; }
         cur = m->prequel_id;
         media_free(m);
@@ -425,7 +427,7 @@ int provider_series_parts(int aid, int **out_parts, int *out_count) {
     int cur = root;
     while (n < SERIES_PARTS_MAX) {
         parts[n++] = cur;
-        MediaInfo *m = anilist_fetch(cur, 1);
+        MediaInfo *m = anilist_fetch(cur, 0);   // list fetch has relations, cached
         int next = (m && m->sequel_id > 0) ? m->sequel_id : 0;
         media_free(m);
         if (!next) break;

@@ -347,6 +347,11 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
         wasabi_series_info_v2(out, m);
         sb_puts(out, "]}");
         media_free(m);
+        // This is the first request when a show opens; up_next and seasons fire
+        // right after. Warm the whole franchise now (parallel) so those resolve
+        // from cache instead of each doing a cold crawl on first open. Cached
+        // repeat opens cost only SD reads.
+        provider_prefetch_series(aid);
         return 0;
     }
     if (strcmp(kind, "seasons") == 0 && segs[kind_idx + 1][0]) {
