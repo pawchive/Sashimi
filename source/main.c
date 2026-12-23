@@ -23,6 +23,7 @@
 #include <switch.h>
 #include <kaihen/plugin.h>
 #include <curl/curl.h>
+#include <zlib.h>
 
 #include "util.h"
 #include "bridge.h"
@@ -583,6 +584,26 @@ static int wait_fd_ready(int fd, short events, int timeout_ms) {
     }
 }
 
+// Does the request's header block advertise gzip in Accept-Encoding?
+static int request_accepts_gzip(const char *req, size_t header_len) {
+    const char *p = req;
+    const char *end = req + header_len;
+    while (p < end) {
+        if (strncasecmp(p, "Accept-Encoding:", 16) == 0) {
+            const char *nl = strstr(p, "\r\n");
+            const char *vend = nl && nl < end ? nl : end;
+            for (const char *q = p + 16; q + 4 <= vend; q++) {
+                if (strncasecmp(q, "gzip", 4) == 0) return 1;
+            }
+            return 0;
+        }
+        const char *nl = strstr(p, "\r\n");
+        if (!nl || nl >= end) break;
+        p = nl + 2;
+    }
+    return 0;
+}
+
 static int send_all(int fd, const char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -604,39 +625,80 @@ static int send_all(int fd, const char *data, size_t len) {
 
 // Sends the response and returns how long the send took (ms). *send_ok (if
 // given) is 0 when the client went away before the response was written.
+// When gzip_ok (client sent Accept-Encoding: gzip) and the body is large, the
+// body is gzip-compressed: the Wasabi JSON is highly repetitive (image URLs and
+// field names repeat per episode), so a multi-MB episode list compresses ~10x,
+// cutting both transfer time and the client's download/parse cost. libcurl
+// transparently decompresses when it advertised gzip.
 static u64 send_response_bin(int fd, int code, const char *reason,
                              const char *ctype, const char *body, size_t len,
-                             int *send_ok) {
+                             int gzip_ok, int *send_ok) {
     u64 t0 = svcGetSystemTick();
     int ok = 0;
+    const char *out_body = body;
+    size_t out_len = len;
+    char *gz = NULL;
+    int gzipped = 0;
+    if (gzip_ok && len >= 1024) {
+        uLongf bound = compressBound((uLong)len) + 64;
+        gz = (char *)malloc((size_t)bound);
+        if (gz) {
+            // windowBits 15+16 selects the gzip container (RFC 1952) that
+            // Content-Encoding: gzip requires; plain compress2() emits zlib
+            // format, which libcurl would not decode.
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            zs.next_in = (Bytef *)body;
+            zs.avail_in = (uInt)len;
+            zs.next_out = (Bytef *)gz;
+            zs.avail_out = (uInt)bound;
+            int zrc = deflateInit2(&zs, 6, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY);
+            if (zrc == Z_OK) {
+                zrc = deflate(&zs, Z_FINISH);
+                uLongf glen = zs.total_out;
+                deflateEnd(&zs);
+                if (zrc == Z_STREAM_END && glen < len) {
+                    out_body = gz; out_len = (size_t)glen; gzipped = 1;
+                } else {
+                    free(gz); gz = NULL;
+                }
+            } else {
+                free(gz); gz = NULL;
+            }
+        }
+    }
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
                      "Content-Type: %s\r\n"
                      "Content-Length: %lu\r\n"
+                     "%s"
                      "Cache-Control: no-store\r\n"
                      "Connection: close\r\n"
                      "\r\n",
                      code, reason, ctype ? ctype : "application/json",
-                     (unsigned long)len);
+                     (unsigned long)out_len,
+                     gzipped ? "Content-Encoding: gzip\r\n" : "");
     if (n <= 0) {
+        free(gz);
         if (send_ok) *send_ok = 0;
         return 0;
     }
-    if (len && g_opt.single_send && len <= SINGLE_SEND_MAX) {
-        char *both = (char *)malloc((size_t)n + len);
+    if (out_len && g_opt.single_send && out_len <= SINGLE_SEND_MAX) {
+        char *both = (char *)malloc((size_t)n + out_len);
         if (both) {
             memcpy(both, hdr, (size_t)n);
-            memcpy(both + n, body, len);
-            ok = send_all(fd, both, (size_t)n + len) == 0;
+            memcpy(both + n, out_body, out_len);
+            ok = send_all(fd, both, (size_t)n + out_len) == 0;
             free(both);
         } else {
-            ok = send_all(fd, hdr, (size_t)n) == 0 && send_all(fd, body, len) == 0;
+            ok = send_all(fd, hdr, (size_t)n) == 0 && send_all(fd, out_body, out_len) == 0;
         }
     } else {
         ok = send_all(fd, hdr, (size_t)n) == 0;
-        if (ok && len) ok = send_all(fd, body, len) == 0;
+        if (ok && out_len) ok = send_all(fd, out_body, out_len) == 0;
     }
+    free(gz);
     if (send_ok) *send_ok = ok;
     return ticks_to_ms(svcGetSystemTick() - t0);
 }
@@ -780,26 +842,26 @@ static void handle_request(int fd, const char *peer_ip) {
                  "\"listening\":%s,\"probe_done\":%s,\"port\":%d}",
                  g_listen_ok ? "true" : "false",
                  g_probe_done ? "true" : "false", PLUGIN_PORT);
-        send_response_bin(fd, 200, "OK", "application/json", body_out, (size_t)bn, NULL);
+        send_response_bin(fd, 200, "OK", "application/json", body_out, (size_t)bn, 0, NULL);
         return;
     }
     if (strcmp(path, "/probe") == 0) {
         char probe_copy[PROBE_JSON_CAP];
         snapshot_probe(probe_copy, sizeof(probe_copy), NULL);
-        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy), NULL);
+        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy), 0, NULL);
         return;
     }
     if (strcmp(path, "/probe/run") == 0) {
         run_probes("manual");
         char probe_copy[PROBE_JSON_CAP];
         snapshot_probe(probe_copy, sizeof(probe_copy), NULL);
-        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy), NULL);
+        send_response_bin(fd, 200, "OK", "application/json", probe_copy, strlen(probe_copy), 0, NULL);
         return;
     }
     if (strcmp(path, "/debug/recent") == 0) {
         char recent[16384];
         build_recent_json(recent, sizeof(recent));
-        send_response_bin(fd, 200, "OK", "application/json", recent, strlen(recent), NULL);
+        send_response_bin(fd, 200, "OK", "application/json", recent, strlen(recent), 0, NULL);
         return;
     }
 
@@ -829,7 +891,8 @@ static void handle_request(int fd, const char *peer_ip) {
     const char *out_data = out.buf ? out.buf : "";
     u64 ms = ticks_to_ms(svcGetSystemTick() - tick0);
     int send_ok = 1;
-    u64 send_ms = send_response_bin(fd, status, status_reason(status), ctype, out_data, out_len, &send_ok);
+    int gzip_ok = request_accepts_gzip(g_req, header_len);
+    u64 send_ms = send_response_bin(fd, status, status_reason(status), ctype, out_data, out_len, gzip_ok, &send_ok);
     // ms = time spent serving the request, send = time spent writing the
     // response to the client. A large send value means the client or the
     // loopback path is delaying the response, not the bridge.
@@ -843,12 +906,14 @@ static void handle_request(int fd, const char *peer_ip) {
             prev[o++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
         }
         prev[o] = '\0';
-        log_line_deferred("RESP %d len=%zu ct=%s ms=%llu send=%llu%s body=%s", status, out_len, ctype,
+        log_line_deferred("RESP %d len=%zu ct=%s ms=%llu send=%llu%s%s body=%s", status, out_len, ctype,
                           (unsigned long long)ms, (unsigned long long)send_ms,
+                          (gzip_ok && out_len >= 1024) ? " gz" : "",
                           send_ok ? "" : " sendfail", prev);
     } else {
-        log_line_deferred("RESP %d len=%zu ct=%s ms=%llu send=%llu%s", status, out_len, ctype,
+        log_line_deferred("RESP %d len=%zu ct=%s ms=%llu send=%llu%s%s", status, out_len, ctype,
                           (unsigned long long)ms, (unsigned long long)send_ms,
+                          (gzip_ok && out_len >= 1024) ? " gz" : "",
                           send_ok ? "" : " sendfail");
     }
     if (!send_ok) log_line("http: response send failed (status=%d len=%zu)", status, out_len);
