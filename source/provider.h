@@ -106,6 +106,9 @@ const KaaSubtitle *kruss_pick_english(const KrussInfo *ki);
 // AniList stores sequel seasons as separate Media entries linked by SEQUEL/PREQUEL.
 // These collapse them into one ordered franchisor chain so a show like
 // "Dan Da Dan" is one series with seasons instead of several separate titles.
+// Strip a title's "Season N"/"2nd Season"/"Cour N"/"Part N"/(year) suffix to a
+// usable franchise key (used for cheap card dedup; malloc result).
+char *strip_title_suffix_dup(const char *s);
 int provider_series_root(int aid);                                // earliest season (follows prequels)
 // Ordered season AniList ids, earliest first. On success *out_parts is malloc'd
 // (free it) and *out_count is set (>=1). Returns 0 / -1. Cached per root.

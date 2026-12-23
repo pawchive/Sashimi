@@ -225,6 +225,11 @@ static void series_root_seq(int aid, int *root_out, int *seq_out) {
     if (seq_out) *seq_out = seq;
 }
 
+// List-local franchise dedup: skip a sequel season whose base title already
+// appeared earlier in this response (see definitions near build_media_items).
+static int media_series_dup(const MediaInfo *m, char seen[][128], int *seen_n);
+static int media_is_sequel(const MediaInfo *m);
+
 static int handle_cms(const char *path, const char *query, StrBuf *out, int *status, int first_ns,
                       char segs[][300]) {
     // find first known CMS kind segment
@@ -243,6 +248,8 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
         StrBuf items; sb_init(&items);
         int count = 0;
         char *save = NULL;
+        char seen[64][128];
+        int seen_n = 0;
         for (char *tok = strtok_r(ids, ",", &save); tok && count < 50; tok = strtok_r(NULL, ",", &save)) {
             while (*tok == ' ') tok++;
             int aid = 0, num = 0; char prov[32], cat[16], slug[160];
@@ -253,7 +260,7 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
             if (!m) continue;
             // Omit shows with no playable episodes (no KAA videos) from card
             // objects too, and fold sequel seasons behind their first season.
-            if (!is_ep && (provider_is_unplayable(aid) || m->prequel_id)) { media_free(m); continue; }
+            if (!is_ep && (provider_is_unplayable(aid) || media_series_dup(m, seen, &seen_n))) { media_free(m); continue; }
             if (count) sb_putc(&items, ',');
             if (is_ep) {
                 ProviderEpisode pe;
@@ -381,15 +388,45 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
 }
 
 // Build a browse/search items array from media list.
+// List-local franchise dedup: skip a sequel season whose base title (season/part
+// suffix stripped) already appeared earlier in this response, so "Dan Da Dan" and
+// "Dan Da Dan Season 2" render as one card without fetching relations at list time.
+static int media_series_dup(const MediaInfo *m, char seen[][128], int *seen_n) {
+    const char *t = media_title(m);
+    char *stripped = strip_title_suffix_dup(t);
+    char *key = norm_alnum_dup(stripped ? stripped : "");
+    free(stripped);
+    int dup = 0;
+    if (!key || !*key) { free(key); return 0; }
+    for (int i = 0; i < *seen_n; i++) {
+        if (strcmp(seen[i], key) == 0) { dup = 1; break; }
+    }
+    if (!dup && *seen_n < 64) snprintf(seen[(*seen_n)++], 128, "%s", key);
+    free(key);
+    return dup;
+}
+
+// Does the title carry a season/part suffix (i.e. it's a later season, not the
+// franchise root)? Used to keep the home hero on the root title.
+static int media_is_sequel(const MediaInfo *m) {
+    const char *t = media_title(m);
+    char *stripped = strip_title_suffix_dup(t);
+    int changed = (stripped && strcmp(stripped, t) != 0);
+    free(stripped);
+    return changed;
+}
+
 static void build_media_items(StrBuf *items, MediaInfo **medias, int count, int as_episode) {
     int first = 1;
+    char seen[64][128];
+    int seen_n = 0;
     for (int i = 0; i < count; i++) {
         MediaInfo *m = medias[i];
         if (!m) continue;
         if (m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0))
             continue;
-        if (m->prequel_id)
-            continue;   // sequel season: the franchise's first season owns the card
+        if (media_series_dup(m, seen, &seen_n))
+            continue;
         if (provider_is_unplayable(m->id))
             continue;
         if (!first) sb_putc(items, ',');
@@ -455,11 +492,13 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
                 StrBuf arr; sb_init(&arr);
                 sb_putc(&arr, '[');
                 int first = 1;
+                char seen[64][128];
+                int seen_n = 0;
                 for (int i = 0; i < count; i++) {
                     MediaInfo *m = items[i];
                     if (!m) continue;
                     if (m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0)) continue;
-                    if (m->prequel_id) continue;
+                    if (media_series_dup(m, seen, &seen_n)) continue;
                     if (only_movies && !(m->format && strcmp(m->format, "MOVIE") == 0)) continue;
                     if (provider_is_unplayable(m->id)) continue;
                     if (!first) sb_putc(&arr, ',');
@@ -709,7 +748,7 @@ static int handle_home(const char *path, StrBuf *out) {
                 MediaInfo *m = items[i];
                 if (!m) continue;
                 if (m->status && strcmp(m->status, "NOT_YET_RELEASED") == 0) continue;
-                if (m->prequel_id) continue;
+                if (media_is_sequel(m)) continue;
                 if (provider_is_unplayable(m->id)) continue;
                 hero = m; break;
             }
@@ -731,13 +770,15 @@ static int handle_home(const char *path, StrBuf *out) {
         } else {
             // filter out unreleased/cancelled items without double-freeing pointers
             int w = 0;
+            char seen[64][128];
+            int seen_n = 0;
             for (int i = 0; i < count; i++) {
                 MediaInfo *m = items[i];
                 if (m && m->status && (strcmp(m->status, "NOT_YET_RELEASED") == 0 || strcmp(m->status, "CANCELLED") == 0)) {
                     media_free(m);
                     continue;
                 }
-                if (m && m->prequel_id) {
+                if (m && media_series_dup(m, seen, &seen_n)) {
                     media_free(m);
                     continue;
                 }

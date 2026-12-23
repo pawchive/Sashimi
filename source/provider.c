@@ -22,8 +22,7 @@ static const char *AL_LIST_FIELDS =
     "id title{romaji english native} coverImage{large extraLarge} bannerImage "
     "format season seasonYear episodes duration status isAdult genres "
     "startDate{year month day} studios(isMain:true){nodes{name isAnimationStudio}} "
-    "nextAiringEpisode{episode airingAt} "
-    "relations{edges{relationType node{id type format}}}";
+    "nextAiringEpisode{episode airingAt}";
 
 static const char *AL_FULL_FIELDS =
     "id title{romaji english native} description(asHtml:false) "
@@ -397,7 +396,7 @@ int provider_series_root(int aid) {
     if (aid <= 0) return aid;
     int cur = aid;
     for (int guard = 0; guard < 20; guard++) {
-        MediaInfo *m = anilist_fetch(cur, 0);
+        MediaInfo *m = anilist_fetch(cur, 1);
         if (!m || m->prequel_id <= 0) { media_free(m); return cur; }
         cur = m->prequel_id;
         media_free(m);
@@ -425,7 +424,7 @@ int provider_series_parts(int aid, int **out_parts, int *out_count) {
     int cur = root;
     while (n < SERIES_PARTS_MAX) {
         parts[n++] = cur;
-        MediaInfo *m = anilist_fetch(cur, 0);
+        MediaInfo *m = anilist_fetch(cur, 1);
         int next = (m && m->sequel_id > 0) ? m->sequel_id : 0;
         media_free(m);
         if (!next) break;
@@ -1049,7 +1048,7 @@ static void meta_free_all(EpsMeta *meta, int max_num) {
 }
 
 // Copy the part of `s` before a season suffix / trailing (year) marker.
-static char *strip_title_suffix_dup(const char *s) {
+char *strip_title_suffix_dup(const char *s) {
     if (!s) return NULL;
     char *copy = str_dup(s);
     if (!copy) return NULL;
