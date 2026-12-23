@@ -22,7 +22,8 @@ static const char *AL_LIST_FIELDS =
     "id title{romaji english native} coverImage{large extraLarge} bannerImage "
     "format season seasonYear episodes duration status isAdult genres "
     "startDate{year month day} studios(isMain:true){nodes{name isAnimationStudio}} "
-    "nextAiringEpisode{episode airingAt}";
+    "nextAiringEpisode{episode airingAt} "
+    "relations{edges{relationType node{id type format}}}";
 
 static const char *AL_FULL_FIELDS =
     "id title{romaji english native} description(asHtml:false) "
