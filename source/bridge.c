@@ -529,6 +529,19 @@ static int handle_discover(const char *query, StrBuf *out, int ns, char segs[][3
             build_media_items(&arr, items, count, 0);
             int cnt = 0;
             for (int i = 0; i < count; i++) if (items[i]) cnt++;
+            // The details screen loads these recommended shows next; queue them
+            // for background prewarm so opening one resolves from cache.
+            for (int i = 0; i < count; i++)
+                if (items[i]) provider_prewarm_enqueue(items[i]->id);
+            // The app opens the TOP recommendation right away (before idle
+            // prewarm can run), so warm it synchronously: its parallel prefetch
+            // (~1 s) replaces the app's serial cold up_next+seasons load (~2 s).
+            for (int i = 0; i < count; i++) {
+                if (items[i] && !provider_is_unplayable(items[i]->id)) {
+                    provider_prefetch_series(items[i]->id);
+                    break;
+                }
+            }
             list_response_from_items(out, arr.buf, arr.len, cnt);
             sb_free(&arr);
             media_list_free(items, count);

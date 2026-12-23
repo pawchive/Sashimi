@@ -2304,8 +2304,13 @@ int provider_play_by_eid(const char *eid, KrussInfo *out_info, char **out_show_s
 // A KAA match with zero episodes is remembered as unplayable (persisted to SD)
 // so home/browse/search stop offering it (e.g. 220211).
 
-#define PREWARM_MAX_EPISODES 120   // skip AniList-known long shows
-#define PREWARM_MAX_PAGES 3        // skip unknown-episode shows that page widely
+// Episode pages are fetched in parallel now, so warming a few-hundred-episode
+// show costs ~one round-trip wave. Only truly huge ongoing shows (One Piece,
+// ~1200 eps / 12 pages) are left for on-demand crawling. The old 120-eps/3-page
+// guard excluded Black Clover (170), Naruto (220) and Shippuden (500) — the
+// shows actually watched — so they stayed cold and their detail pages stalled.
+#define PREWARM_MAX_EPISODES 600
+#define PREWARM_MAX_PAGES 8
 #define PREWARM_QUEUE_N 256
 #define NOPLAY_PATH "/kaihen/crunchybridge-noplay.txt"
 
