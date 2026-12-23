@@ -126,7 +126,10 @@ typedef struct {
     int duration_ms;
 } ProviderEpisode;
 
-// Resolve AniList media -> KAA slug -> episode list (cached per aid for a few minutes).
+// Resolve AniList media -> KAA slug -> episode list (cached per aid for a few
+// minutes). Fast path: applies merged metadata from the SD cache only; on a
+// miss the list carries KAA titles/thumbnails and background enrichment is
+// queued (idle prewarm), so the request never blocks on Crunchyroll/AniZip/TVMaze.
 int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char **out_show_slug);
 // Merge Crunchyroll/AniZip/TVMaze metadata into a ProviderEpisode list (fills the
 // `emeta:<aid>` SD cache). Public so the idle prewarm can call it separately.

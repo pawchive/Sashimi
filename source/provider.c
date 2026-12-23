@@ -1789,13 +1789,17 @@ static void meta_store_cache(int aid, const EpsMeta *meta, int max_num, int n_ep
     sb_free(&sb);
 }
 
-void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
-    if (!m || !eps || n <= 0) return;
+// allow_fetch=0: apply the merged-metadata SD cache only (a few ms); on a miss
+// leave the KAA metadata as-is and return 0 so the caller can queue background
+// enrichment instead of blocking the request on Crunchyroll/AniZip/TVMaze.
+// Returns 1 when merged metadata was applied.
+static int enrich_episodes_internal(const MediaInfo *m, ProviderEpisode *eps, int n, int allow_fetch) {
+    if (!m || !eps || n <= 0) return 0;
     int max_num = 0;
     for (int i = 0; i < n; i++) if (eps[i].number > max_num) max_num = eps[i].number;
-    if (max_num <= 0) return;
+    if (max_num <= 0) return 0;
     EpsMeta *meta = (EpsMeta *)calloc((size_t)max_num + 1, sizeof(EpsMeta));
-    if (!meta) return;
+    if (!meta) return 0;
     for (int i = 0; i < n; i++) {
         int num = eps[i].number;
         if (num <= 0 || num > max_num) continue;
@@ -1806,6 +1810,10 @@ void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
         if (eps[i].duration_ms > 0) meta[num].duration_ms = eps[i].duration_ms;
     }
     int hit = meta_load_cache(m->id, meta, max_num, n);
+    if (!hit && !allow_fetch) {
+        meta_free_all(meta, max_num);
+        return 0;
+    }
     if (!hit) {
         int cr = cr_apply_meta(m, n, max_num, meta);
         int complete = 1;
@@ -1856,6 +1864,11 @@ void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
         if (me->duration_ms > 0) eps[i].duration_ms = me->duration_ms;
     }
     meta_free_all(meta, max_num);
+    return 1;
+}
+
+void provider_enrich_episodes(const MediaInfo *m, ProviderEpisode *eps, int n) {
+    enrich_episodes_internal(m, eps, n, 1);
 }
 
 void provider_episode_free(ProviderEpisode *ep) {
@@ -1964,8 +1977,12 @@ int provider_episodes(int aid, ProviderEpisode **out_eps, int *out_count, char *
     ProviderEpisode *eps = NULL; int n = 0; char *slug = NULL;
     int rc = provider_episodes_raw(aid, &m, &eps, &n, &slug);
     if (rc != 0) return rc;
-    // Merge episode titles/descriptions/thumbnails/air dates from metadata sources.
-    provider_enrich_episodes(m, eps, n);
+    // Apply merged metadata from the SD cache only (a few ms). On a miss, keep
+    // the KAA titles/thumbnails and queue background enrichment (idle prewarm)
+    // instead of blocking this request on Crunchyroll/AniZip/TVMaze lookups —
+    // those took 1-3 s per season and multiplied across merged seasons.
+    if (!enrich_episodes_internal(m, eps, n, 0))
+        provider_prewarm_enqueue(aid);
     media_free(m);
     if (out_show_slug) *out_show_slug = slug; else free(slug);
     *out_eps = eps;
