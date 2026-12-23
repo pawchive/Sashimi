@@ -286,11 +286,19 @@ static int handle_cms(const char *path, const char *query, StrBuf *out, int *sta
             free_provider_eps(eps, n);
         }
         if (cnt == 0) {
-            ProviderEpisode pe;
-            make_synth_ep(&pe, 1, "Coming Soon");
-            wasabi_episode_object(&items, m, &pe, "kaa", "sub", "kaa-1");
-            provider_episode_free(&pe);
-            cnt = 1;
+            // A NOT_YET_RELEASED title with an empty episodes list crashes the
+            // client (data abort, "missing episode map entry"), so keep one
+            // "Coming Soon" row for it. For anything else with zero KAA
+            // episodes (airs/finished shows the provider simply lacks), leave
+            // the list empty: a tappable "Coming Soon" row is what led to the
+            // 502 "something went wrong" screen, and there is nothing to play.
+            if (m->status && strcmp(m->status, "NOT_YET_RELEASED") == 0) {
+                ProviderEpisode pe;
+                make_synth_ep(&pe, 1, "Coming Soon");
+                wasabi_episode_object(&items, m, &pe, "kaa", "sub", "kaa-1");
+                provider_episode_free(&pe);
+                cnt = 1;
+            }
         }
         list_response_from_items(out, items.buf, items.len, cnt);
         sb_free(&items);
